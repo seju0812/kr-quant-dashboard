@@ -13,6 +13,7 @@
 # [만들어지는 파일]  (날짜는 데이터 기준일, 예: 20261209)
 #   kospi_날짜.csv / kospi_날짜.xlsx   : 코스피 전 종목
 #   screen_날짜.csv / screen_날짜.xlsx : 조건에 맞는 종목만 (ROE 높은 순)
+#                                       + "일회성 의심", "소형주", "업종명" 표시 컬럼 (표시만 하고 제외하지는 않음)
 #
 # ※ PER/PBR/EPS/BPS 는 KRX 기준이라 직전 사업연도 확정실적 기준입니다. TTM 아님. (README.md 참고)
 
@@ -29,8 +30,13 @@ from pykrx import stock             # pykrx 의 주식 데이터 기능을 가�
 MIN_ROE = 15        # ROE 가 이 값(%) 이상인 종목만 뽑습니다
 MAX_PBR = 1         # PBR 이 이 값 이하인 종목만 뽑습니다 (0 보다 커야 하는 조건은 아래에서 따로 확인)
 
+# 표시용 기준 (screen 결과에 표시만 하고, 종목을 빼지는 않습니다)
+ONE_OFF_PER = 3                 # PER 이 이 값 미만이면 "일회성 의심" 표시 (일회성 이익으로 PER 이 비정상적으로 낮을 수 있음)
+SMALL_CAP = 100_000_000_000     # 시가총액이 이 값(원) 미만이면 "소형주" 표시 (1000억 원 = 100,000,000,000 원)
+
 # 파일의 제목 줄 (CSV 와 엑셀에 똑같이 씁니다)
 HEADER = ["날짜", "종목코드", "종목명", "종가", "시가총액", "PER", "PBR", "EPS", "BPS", "ROE(%)"]
+SCREEN_HEADER = HEADER + ["일회성 의심", "소형주", "업종명"]  # screen 파일에만 붙는 표시 컬럼 3개
 CODE_COLUMN = 2     # 종목코드가 몇 번째 칸인지 (엑셀에서 텍스트 서식을 줄 때 사용, 1부터 셉니다)
 ROE_INDEX = 9       # 한 줄(리스트) 안에서 ROE 가 몇 번째 자리인지 (0부터 셉니다)
 
@@ -38,23 +44,23 @@ ROE_INDEX = 9       # 한 줄(리스트) 안에서 ROE 가 몇 번째 자리인�
 # ---------------------------------------------------------------
 # 함수 만들기: 같은 일을 두 번(전체 / 스크리닝) 하므로 함수로 묶어 둡니다
 # ---------------------------------------------------------------
-def save_csv(file_name, rows):
-    """rows(리스트의 리스트)를 CSV 파일로 저장합니다."""
+def save_csv(file_name, header, rows):
+    """header(제목 줄)와 rows(리스트의 리스트)를 CSV 파일로 저장합니다."""
     f = open(file_name, "w", newline="", encoding="utf-8-sig")  # 파일을 쓰기 모드로 엽니다 (utf-8-sig: 엑셀 한글 깨짐 방지)
     writer = csv.writer(f)                                      # CSV 쓰기 도구를 만듭니다
-    writer.writerow(HEADER)                                     # 첫 줄(제목 줄)을 씁니다
+    writer.writerow(header)                                     # 첫 줄(제목 줄)을 씁니다
     for row in rows:                                            # 각 줄마다 반복하며
         writer.writerow(row)                                    # 파일에 한 줄씩 씁니다
     f.close()                                                   # 다 썼으면 파일을 닫습니다
     print("저장 완료:", file_name, "(", len(rows), "종목 )")       # 끝났다는 메시지를 출력합니다
 
 
-def save_excel(file_name, rows):
-    """rows 를 엑셀(.xlsx) 파일로 저장합니다. 종목코드 칸은 텍스트 서식이라 앞자리 0 이 유지됩니다."""
+def save_excel(file_name, header, rows):
+    """header 와 rows 를 엑셀(.xlsx) 파일로 저장합니다. 종목코드 칸은 텍스트 서식이라 앞자리 0 이 유지됩니다."""
     wb = Workbook()                     # 새 엑셀 파일(통합 문서)을 만듭니다
     ws = wb.active                      # 첫 번째 시트를 가져옵니다
     ws.title = "KOSPI"                  # 시트 이름을 KOSPI 로 바꿉니다
-    ws.append(HEADER)                   # 첫 줄(제목 줄)을 씁니다
+    ws.append(header)                   # 첫 줄(제목 줄)을 씁니다
     for row in rows:                    # 각 줄마다 반복하며
         ws.append(row)                  # 시트에 한 줄씩 씁니다
     for r in range(2, ws.max_row + 1):              # 2번째 줄(제목 다음)부터 마지막 줄까지 반복하며
@@ -108,6 +114,17 @@ print(found_date, "기준 데이터를 찾았습니다. 종목 수:", len(fund))
 
 # 같은 날짜의 종가·시가총액 표도 가져옵니다 (PER 표와는 다른 곳에 있어서 한 번 더 불러옵니다)
 cap = stock.get_market_cap_by_ticker(found_date, market="KOSPI")  # 컬럼: 종가, 시가총액, 거래량, 거래대금, 상장주식수
+
+# 같은 날짜의 업종 분류 표도 가져옵니다 (컬럼: 종목명, 업종명, 종가, 대비, 등락률, 시가총액)
+# 업종 정보는 "있으면 좋은" 정보라서, 가져오다 실패해도 프로그램이 멈추지 않게 try 로 감쌉니다
+try:                                                                    # 아래 줄을 시도해 보고
+    sector = stock.get_market_sector_classifications(found_date, "KOSPI")  # 업종 분류 표를 가져옵니다
+except Exception:                                                       # 에러가 나면
+    sector = None                                                       # 업종 표가 없다고 기록합니다
+
+if sector is None or len(sector) == 0:                     # 업종 표를 못 가져왔으면
+    print("업종 정보를 가져오지 못해 업종명 칸은 빈칸으로 둡니다.")  # 안내만 하고 계속 진행합니다
+    sector = None                                          # 아래에서 "없음"으로 판단할 수 있게 None 으로 맞춥니다
 
 
 # ---------------------------------------------------------------
@@ -176,7 +193,27 @@ for ticker in fund.index:           # 표의 각 줄(종목코드)마다 반복�
     # 스크리닝 조건 확인: ROE 15% 이상 + PBR 0 초과 1 이하
     if roe != "":                                       # ROE 가 계산된 종목 중에서
         if roe >= MIN_ROE and pbr > 0 and pbr <= MAX_PBR:  # 세 조건을 모두 만족하면
-            screen_rows.append(one_row)                 # 스크리닝 결과 리스트에도 추가합니다
+
+            # ① PER 이 3 미만이면 "일회성 의심" 표시 (PER 0 은 값 없음이므로 제외)
+            if per > 0 and per < ONE_OFF_PER:           # PER 이 0 보다 크고 3 보다 작으면
+                one_off = "일회성 의심"                    # 표시 글자를 넣습니다
+            else:                                       # 아니면
+                one_off = ""                            # 빈칸으로 둡니다
+
+            # ② 시가총액 1000억 미만이면 "소형주" 표시
+            if market_cap != "" and market_cap < SMALL_CAP:  # 시가총액 값이 있고 1000억 원보다 작으면
+                small = "소형주"                              # 표시 글자를 넣습니다
+            else:                                           # 아니면
+                small = ""                                  # 빈칸으로 둡니다
+
+            # ③ 업종명 찾기
+            if sector is not None and ticker in sector.index:   # 업종 표가 있고 그 안에 이 종목이 있으면
+                sector_name = sector.loc[ticker, "업종명"]       # 업종명을 꺼냅니다 (예: 전기·전자)
+            else:                                               # 없으면
+                sector_name = ""                                # 빈칸으로 둡니다
+
+            screen_row = one_row + [one_off, small, sector_name]  # 기존 한 줄 뒤에 표시 컬럼 3개를 이어 붙입니다
+            screen_rows.append(screen_row)                      # 스크리닝 결과 리스트에 추가합니다
 
     if count % 100 == 0:                         # 100개마다 한 번씩
         print(count, "/", total, "종목 처리 완료")   # 진행 상황을 출력합니다
@@ -193,10 +230,10 @@ screen_rows.sort(key=get_roe, reverse=True)
 # ---------------------------------------------------------------
 # 5단계: 파일로 저장하기 (CSV 와 엑셀 둘 다)
 # ---------------------------------------------------------------
-save_csv("kospi_" + found_date + ".csv", all_rows)        # 전체 종목 → CSV
-save_excel("kospi_" + found_date + ".xlsx", all_rows)     # 전체 종목 → 엑셀
+save_csv("kospi_" + found_date + ".csv", HEADER, all_rows)        # 전체 종목 → CSV
+save_excel("kospi_" + found_date + ".xlsx", HEADER, all_rows)     # 전체 종목 → 엑셀
 
-save_csv("screen_" + found_date + ".csv", screen_rows)     # 조건 통과 종목 → CSV
-save_excel("screen_" + found_date + ".xlsx", screen_rows)  # 조건 통과 종목 → 엑셀
+save_csv("screen_" + found_date + ".csv", SCREEN_HEADER, screen_rows)     # 조건 통과 종목 → CSV (표시 컬럼 포함)
+save_excel("screen_" + found_date + ".xlsx", SCREEN_HEADER, screen_rows)  # 조건 통과 종목 → 엑셀 (표시 컬럼 포함)
 
 print("조건(ROE", MIN_ROE, "% 이상, PBR 0 초과", MAX_PBR, "이하)을 통과한 종목:", len(screen_rows), "개")  # 결과 요약
