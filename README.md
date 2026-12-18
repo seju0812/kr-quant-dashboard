@@ -50,6 +50,7 @@ echo "DART_API_KEY=발급받은키" > .env     # opendart.fss.or.kr 에서 무�
 | `corp_codes.py` | DART 회사 명부(corpCode.xml, zip)를 받아 종목코드가 있는 회사만 `corp_codes.csv` 로 저장. 7일 안에 만든 파일이 있으면 다시 받지 않음 |
 | `ttm.py` | 종목 하나의 TTM 순이익·ROE·TTM PER 계산 함수. 직접 실행하면 숫자마다 출처(보고서·칸·공시 링크)와 계산 과정을 출력 |
 | `batch.py` | `ttm.py` 함수를 KOSPI 전 종목에 돌려 `fundamentals.csv` 저장 |
+| `screen.py` | `fundamentals.csv` + PBR 로 저PBR·고ROE 종목 선별 → `screened.csv` (아래 참고) |
 | `dart_test.py` | (2강 과제) 삼성전자 2024년 주요계정 조회 예제 |
 
 ### 무엇을 계산하나
@@ -99,7 +100,7 @@ echo "DART_API_KEY=발급받은키" > .env     # opendart.fss.or.kr 에서 무�
 | `fundamentals.csv` | 종목코드, 회사명, 시가총액(보통주+우선주), KRX PER, TTM PER, 3년 평균 ROE(%), 일회성 의심 |
 | `failed.csv` | 계산 못 한 회사·단계(시가총액/TTM PER/ROE)·이유. 단계가 `주의(...)` 인 줄은 값은 계산했지만 근사값을 쓴 경우 |
 | `corp_codes.csv` | 종목코드 ↔ DART corp_code 명부 |
-| `dart_cache/` | DART 응답 원본 (`corp_code_연도_보고서코드_CFS.json.gz` (별도는 `_OFS`), gzip 압축). 정상 응답은 계속 재사용, "데이터 없음"은 하루만 재사용 |
+| `dart_cache/` | DART 응답 원본 (`corp_code_연도_보고서코드_CFS.json.gz` (별도는 `_OFS`), gzip 압축). 정상 응답은 계속 재사용, "데이터 없음"은 하루만 재사용. 기업개황(`company_*.json.gz`, 업종 코드)은 30일 재사용 |
 
 - 한 단계가 실패해도 그 칸만 빈칸이 되고 나머지 단계와 다음 회사는 계속 계산합니다.
 - `일회성 의심` (표시만, 종목을 빼지 않음): ① TTM PER 과 KRX PER 이 2배 이상 차이 (`batch.py` 의 `PER_GAP_RATIO`), ② 3년 평균 ROE 가 마이너스인데 TTM 흑자.
@@ -115,3 +116,50 @@ echo "DART_API_KEY=발급받은키" > .env     # opendart.fss.or.kr 에서 무�
 | 일회성 의심 표시 | 175 |
 | 실패 (대부분 TTM 적자 213개, 상장 3년 미만 등 보고서 없음 30개) | 242개 회사 |
 | 근사값 주의 | 13개 회사 |
+
+---
+
+## 저PBR·고ROE 선별 (`screen.py`)
+
+`batch.py` 결과(`fundamentals.csv`)와 `kospi_날짜.csv` 의 PBR 을 종목코드로 합쳐 종목을 고릅니다.
+
+```bash
+.venv/bin/python screen.py     # batch.py 를 먼저 실행해야 함
+```
+
+### 선별 순서
+
+1. `fundamentals.csv` + 가장 최근 `kospi_날짜.csv` 의 PBR 을 종목코드로 합치기
+2. **금융업 제외** → `financials.csv` 에 따로 저장
+3. **TTM PER 빈칸 제외** (적자, 또는 계산 실패)
+4. PBR(0 이하 포함) 또는 3년 평균 ROE 가 없는 회사 제외 (순위를 매길 수 없음)
+5. 남은 회사 중 **PBR 하위 30%** → 그 안에서 **3년 평균 ROE 상위 30%**
+6. ROE 높은 순으로 `screened.csv` 저장 (`일회성 의심` 컬럼은 `fundamentals.csv` 값 그대로)
+
+- 비율은 `screen.py` 맨 위 `PBR_RATIO`, `ROE_RATIO` (기본 0.3), 화면 출력 개수는 `TOP_N`.
+- 경계값과 같은 값은 모두 포함하므로 개수가 정확히 30% 가 아닐 수 있습니다.
+
+### 금융업 판단
+
+KRX 업종은 로그인이 필요해서, DART 기업개황(`company.json`)의 **업종 코드(`induty_code`, 한국표준산업분류)** 를 씁니다.
+
+- 64(금융업)·65(보험 및 연금업)·66(금융 및 보험 관련 서비스업)으로 시작하면 금융업 (은행·보험·증권·카드 등).
+- 단, `649` 로 시작하는 코드(지주회사 등)는 **KB금융 같은 금융지주와 LG·SK 같은 일반 지주회사가 같은 코드(64992)** 를 씁니다.
+  그래서 최근 사업보고서 재무상태표에 **유동자산 구분이 있으면 일반 지주회사**(선별 대상), 없으면 금융지주(제외)로 봅니다.
+  은행·증권 같은 금융회사는 자산을 유동/비유동으로 나누지 않기 때문입니다.
+- 재무제표가 없어 판단할 수 없으면 비금융으로 둡니다 (보통 TTM PER 이 없어 어차피 제외됨).
+- `financials.csv` 의 `금융 판단` 컬럼에 이유가 적혀 있습니다.
+
+### 결과 파일
+
+| 파일 | 내용 |
+|---|---|
+| `screened.csv` | 순위, 종목코드, 회사명, 업종코드, PBR, TTM PER, KRX PER, 3년 평균 ROE(%), 시가총액(보통주+우선주), 일회성 의심 |
+| `financials.csv` | 제외한 금융업 회사 (같은 컬럼 + 금융 판단) |
+
+### 2026-12-18 실행 결과
+
+801개 → 금융업 48개 제외 → TTM PER 빈칸 215개 제외 → PBR·ROE 없음 23개 제외 → 대상 515개
+→ PBR 하위 30% 156개 (PBR 0.38 이하) → ROE 상위 30% **47개** (3년 평균 ROE 7.2% 이상, 일회성 의심 7개).
+금융지주 10개(KB·신한·하나·우리 등)는 제외되고, 일반 지주회사 50개(LG·SK·CJ 등)는 대상에 남았습니다.
+상위 20개 중 8개는 시가총액 1,000억 원 미만이라 거래량이 적을 수 있습니다.

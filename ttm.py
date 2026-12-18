@@ -100,12 +100,12 @@ def write_cache(path, data):
     os.replace(temp, path)  # 다 쓴 뒤에 이름을 바꿔서, 중간에 멈춰도 깨진 캐시가 남지 않게 한다
 
 
-def request_dart(params, label):
+def request_dart(params, label, url=URL):
     """DART 호출. 응답이 늦거나 끊기면 1초, 2초 쉬고 최대 3번까지 시도한다."""
     for attempt in range(1, MAX_TRIES + 1):
         time.sleep(REQUEST_DELAY)
         try:
-            response = requests.get(URL, params=params, timeout=20)
+            response = requests.get(url, params=params, timeout=20)
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError) as e:
@@ -417,6 +417,33 @@ def roe_history(stock_code, last_year=None, years=3):
 def approx_notes(*items):
     """계산에 쓴 숫자 중 '근사값'이 있으면 그 설명 목록 (batch.py가 failed.csv에 '주의'로 남긴다)."""
     return [f"{i['source']}: {i['account']}" for i in items if APPROX in i["account"]]
+
+
+COMPANY_URL = "https://opendart.fss.or.kr/api/company.json"
+COMPANY_TTL = 30 * 24 * 60 * 60  # 회사 개황(업종 코드 등)은 잘 안 바뀌어서 30일 동안 재사용
+
+
+def company_info(corp_code):
+    """DART 기업개황(company.json): 회사명, 업종 코드(induty_code, 한국표준산업분류) 등.
+
+    dart_cache/company_{corp_code}.json.gz 에 저장해서 30일 동안 다시 부르지 않는다.
+    """
+    path = os.path.join(CACHE_DIR, f"company_{corp_code}.json.gz")
+    if os.path.exists(path) and time.time() - os.path.getmtime(path) < COMPANY_TTL:
+        try:
+            with gzip.open(path, "rt", encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, EOFError, ValueError):
+            pass  # 깨진 파일이면 다시 받는다
+    data = request_dart({"crtfc_key": get_api_key(), "corp_code": corp_code},
+                        "기업개황", url=COMPANY_URL)
+    status = data.get("status")
+    if status in ("010", "011", "012", "020", "901"):
+        raise DartLimitError(f"DART 사용 불가 ({status}: {data.get('message')})")
+    if status != "000":
+        raise DartError(f"기업개황 조회 실패 ({status}: {data.get('message')})")
+    write_cache(path, data)
+    return data
 
 
 def latest_kospi_csv():
