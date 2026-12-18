@@ -20,3 +20,6 @@ dart_cache/
 
 # ECOS 응답 캐시 (ecos.py가 만듦)
 ecos_cache/
+
+# KRX·네이버 시세 캐시 (backtest.py가 만듦)
+krx_cache/

@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 from corp_codes import load_corp_codes
 
 URL = "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json"
-REPORT_NAMES = {"11011": "사업보고서", "11014": "3분기보고서"}
+REPORT_NAMES = {"11011": "사업보고서", "11012": "반기보고서", "11013": "1분기보고서", "11014": "3분기보고서"}
 
 CACHE_DIR = "dart_cache"
 NO_DATA_TTL = 24 * 60 * 60   # '데이터 없음(013)' 응답은 하루만 믿는다 (곧 공시될 수 있으므로)
