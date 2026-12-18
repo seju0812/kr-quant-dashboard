@@ -14,3 +14,6 @@ __pycache__/
 
 # macOS
 .DS_Store
+
+# DART 응답 캐시 (batch.py가 만듦)
+dart_cache/
