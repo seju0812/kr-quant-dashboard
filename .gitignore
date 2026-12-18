@@ -17,3 +17,6 @@ __pycache__/
 
 # DART 응답 캐시 (batch.py가 만듦)
 dart_cache/
+
+# ECOS 응답 캐시 (ecos.py가 만듦)
+ecos_cache/
