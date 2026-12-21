@@ -6,6 +6,8 @@
   .venv/bin/python backtest.py --limit 20         # 앞 20개 회사로만 시험
   .venv/bin/python backtest.py --years 2016-2025 --weight cap  # 시가총액 가중 (결과는 *_cap.csv)
   .venv/bin/python backtest.py --years 2016-2025 --max-debt 200  # 부채비율 200% 초과 제외 (*_debt200.csv)
+  .venv/bin/python backtest.py --years 2016-2025 --strategy momentum   # 12-1 모멘텀 상위 10% (*_momentum.csv)
+  .venv/bin/python backtest.py --years 2016-2025 --strategy value_mom  # 저PBR·고ROE 중 모멘텀 ≤ 0 제외
 
 기준일 = 그 달의 첫 거래일. 그날 장 마감 때 알 수 있던 정보만 쓴다.
   - 종목 목록·시가총액: 기준일의 KOSPI 상장 종목과 종가 기준 시가총액 (KRX)
@@ -21,6 +23,13 @@
   - --max-debt N: 부채비율(부채총계 ÷ 자본총계 × 100, 비지배지분 포함 자본총계)이 N%를 넘는 회사를
                   PBR·ROE 선별 전에 후보에서 뺀다. PBR에 쓴 것과 같은 '기준일 전에 공시된 가장 최근
                   재무상태표'를 쓴다. 부채 값을 못 구한 회사는 빼지 않고 개수만 센다
+
+--strategy (선별 방법, 후보 = 위 제외 조건을 통과한 회사):
+  - value(기본): PBR 하위 PBR_RATIO → 그중 3년 평균 ROE 상위 ROE_RATIO
+  - momentum: 후보 전체에서 12-1 모멘텀 상위 MOMENTUM_RATIO
+  - value_mom: value 선별 종목 중 12-1 모멘텀 ≤ 0 인 종목을 뺀다 (모멘텀을 못 구한 종목은 남기고 센다)
+  12-1 모멘텀 = 기준일 12개월 전 종가 → 1개월 전 종가 수익률 (각각 그날 또는 그 전 마지막 거래일 종가).
+  1개월 전 이후 가격은 읽지 않는다. 12개월 전에 상장돼 있지 않았으면 모멘텀 없음
 
 선별된 종목을 기준일 종가에 같은 금액씩 사서 HOLD_YEARS년 뒤(또는 최신 거래일) 종가에 판다.
   - --weight cap: 같은 금액 대신 기준일 보통주 시가총액에 비례해서 산다 (전략·후보 전체 모두).
@@ -80,12 +89,16 @@ YEARLY_CSV = "backtest_yearly.csv"
 PICKS_ALL_CSV = "backtest_picks_all.csv"
 UNIVERSE_ALL_CSV = "backtest_universe_all.csv"
 WEIGHTS = {"equal": "동일 비중", "cap": "시가총액 가중"}
+STRATEGIES = {"value": "저PBR·고ROE", "momentum": "12-1 모멘텀", "value_mom": "저PBR·고ROE + 모멘텀 > 0"}
+MOMENTUM_RATIO = 0.10    # momentum: 후보 중 12-1 모멘텀 상위 비율
 
 PICKS_HEADER = ["기준일", "순위", "종목코드", "회사명", "업종코드", "PBR", "3년 평균 ROE(%)", "TTM 순이익(억원)",
                 "시가총액(억원)", "매수일", "매수가", "매도일", "매도가", "상태",
                 "수익률(비용 전 %)", "수익률(비용 후 %)", "사용 공시 최신 접수일"]
 PICKS_CAP_HEADER = PICKS_HEADER + ["보통주 시가총액(억원)", "시총 비중(%)"]
 DEBT_COLUMNS = ["부채비율(%)", "부채 출처"]  # --max-debt 때만 결과 파일에 붙인다
+MOMENTUM_COLUMNS = ["12-1 모멘텀(%)", "모멘텀 시작일", "모멘텀 끝일"]  # --strategy momentum/value_mom 때만
+YEARLY_MOMENTUM_COLUMNS = ["모멘텀 기준(%)", "모멘텀 ≤ 0 제외(value 선별 중)", "모멘텀 없음"]
 UNIVERSE_HEADER = ["기준일", "종목코드", "회사명", "업종코드", "시가총액(억원)", "지배주주지분(억원)", "자기자본 출처",
                    "PBR", "TTM 순이익(억원)", "TTM 출처", "3년 평균 ROE(%)", "ROE 연도", "사용 공시 최신 접수일",
                    "결과", "이유", "상태", "수익률(비용 후 %)"]
@@ -131,6 +144,17 @@ def add_years(text, years):
     while True:  # 2월 29일 같은 날짜가 없으면 하루씩 당긴다
         try:
             return ymd(d.replace(day=day))
+        except ValueError:
+            day -= 1
+
+
+def add_months(text, months):
+    """YYYYMMDD에 months달을 더한다 (음수면 뺀다). 그 달에 같은 날이 없으면 말일."""
+    total = int(text[:4]) * 12 + int(text[4:6]) - 1 + months
+    year, month, day = total // 12, total % 12 + 1, int(text[6:])
+    while True:
+        try:
+            return ymd(datetime.date(year, month, day))
         except ValueError:
             day -= 1
 
@@ -190,6 +214,41 @@ def closes(ticker, start, end):
     # 과거 구간만 영구 캐시. 오늘이 들어간 구간은 날짜까지 이름에 넣어 매일 새로 받는다
     suffix = "" if end < ymd(datetime.date.today()) else "_" + ymd(datetime.date.today())
     return cached(f"ohlcv_{ticker}_{start}_{end}{suffix}", fetch)
+
+
+def cached_series(ticker, start, end):
+    """krx_cache에 이미 있는 이 종목의 종가 파일 중 [start, end]를 덮는 것. 없으면 None.
+
+    backtest가 해마다 받아 둔 '기준일 한 달 전 ~ 1년 뒤' 파일을 다음 해 모멘텀 계산에 다시 쓰기 위한 것.
+    """
+    prefix = f"ohlcv_{ticker}_"
+    for name in sorted(os.listdir(KRX_CACHE)):
+        if not (name.startswith(prefix) and name.endswith(".json.gz")):
+            continue
+        parts = name[len(prefix):-len(".json.gz")].split("_")
+        if len(parts) >= 2 and parts[0] <= start and parts[1] >= end:
+            with gzip.open(os.path.join(KRX_CACHE, name), "rt", encoding="utf-8") as f:
+                return json.load(f)
+    return None
+
+
+def momentum_12_1(ticker, base_date):
+    """12-1 모멘텀 (12개월 전 종가 → 1개월 전 종가 수익률, 시작일, 끝일). 못 구하면 (None, '', '').
+
+    1개월 전 날짜보다 뒤의 가격은 잘라 버리고 본다 (기준일 이후는 물론 직전 한 달도 쓰지 않는다).
+    """
+    t12, t1 = add_months(base_date, -12), add_months(base_date, -1)
+    series = [(d, p) for d, p in (cached_series(ticker, t12, t1) or []) if d <= t1]
+    d12, p12 = price_on_or_before(series, t12)
+    if not p12:  # 캐시가 없거나, 있어도 12개월 전 종가가 없으면 (그날 거래정지 등) 한 달 앞부터 새로 받는다
+        start = ymd(to_date(t12) - datetime.timedelta(days=31))
+        series = [(d, p) for d, p in closes(ticker, start, t1) if d <= t1]
+        d12, p12 = price_on_or_before(series, t12)
+    d1, p1 = price_on_or_before(series, t1)
+    if not p12 or not p1:  # 12개월 전에 아직 상장 전 등
+        return None, "", ""
+    assert d1 < base_date, f"{ticker}: 모멘텀에 기준일 이후 가격 사용 {d1}"
+    return p1 / p12 - 1, dash(d12), dash(d1)
 
 
 def trading_days(start, end):
@@ -533,9 +592,10 @@ def portfolio(rows, value, weight):
 # 한 기준일 백테스트
 # ---------------------------------------------------------------
 
-def run_backtest(base_month, limit=None, weight="equal", max_debt=None):
+def run_backtest(base_month, limit=None, weight="equal", max_debt=None, strategy="value"):
     """base_month 첫 거래일 기준 백테스트. 결과 dict. weight: equal(동일 비중) / cap(시가총액 가중).
-    max_debt: 부채비율(%)이 이 값을 넘는 회사는 PBR·ROE 선별 전에 후보에서 뺀다 (None이면 안 뺌)."""
+    max_debt: 부채비율(%)이 이 값을 넘는 회사는 PBR·ROE 선별 전에 후보에서 뺀다 (None이면 안 뺌).
+    strategy: value(저PBR·고ROE) / momentum(12-1 모멘텀 상위) / value_mom(value 중 모멘텀 ≤ 0 제외)."""
     started = time.time()
     base_date = trading_days(base_month + "01", base_month + "31")[0]
     target = add_years(base_date, HOLD_YEARS)
@@ -583,6 +643,32 @@ def run_backtest(base_month, limit=None, weight="equal", max_debt=None):
         r["결과"] = "선별" if r["종목코드"] in picked else "탈락"
         r["이유"] = "" if r["종목코드"] in picked else ("ROE 기준 미달" if r["종목코드"] in low else "PBR 기준 초과")
 
+    # 4-1) 모멘텀 전략: momentum은 후보 전체, value_mom은 value 선별 종목만 12-1 모멘텀을 구한다
+    mom_limit, mom_missing, mom_dropped = None, [], []
+    if strategy != "value":
+        need = candidates if strategy == "momentum" else picks
+        for i, r in enumerate(need, 1):
+            mom, r["모멘텀 시작일"], r["모멘텀 끝일"] = momentum_12_1(r["종목코드"], base_date)
+            r["mom"] = mom
+            r["12-1 모멘텀(%)"] = pct(mom)
+            if mom is None:
+                mom_missing.append(r)
+            if i % 100 == 0 or i == len(need):
+                print(f"  모멘텀 [{i}/{len(need)}] {time.time() - started:.0f}초")
+        if strategy == "momentum":
+            ranked = [r for r in candidates if r["mom"] is not None]
+            picks, mom_limit = take_highest(ranked, "mom", MOMENTUM_RATIO)
+            picked = {r["종목코드"] for r in picks}
+            for r in candidates:
+                r["결과"] = "선별" if r["종목코드"] in picked else "탈락"
+                r["이유"] = "" if r["종목코드"] in picked else (
+                    "모멘텀 없음" if r["mom"] is None else "모멘텀 기준 미달")
+        else:
+            mom_dropped = [r for r in picks if r["mom"] is not None and r["mom"] <= 0]
+            for r in mom_dropped:
+                r.update({"결과": "탈락", "이유": "모멘텀 ≤ 0"})
+            picks = [r for r in picks if r not in mom_dropped]
+
     # 5) 수익률: 후보 전체를 계산하고, 선별 종목은 그 안에서 꺼낸다
     still_listed = {}
     for market in ("KOSPI", "KOSDAQ", "KONEX"):
@@ -598,7 +684,10 @@ def run_backtest(base_month, limit=None, weight="equal", max_debt=None):
             print(f"  주가 [{i}/{len(candidates)}] {time.time() - started:.0f}초")
     priced = [r for r in candidates if "net" in r]
     picks_priced = [r for r in picks if "net" in r]
-    picks.sort(key=lambda r: r["3년 평균 ROE(%)"], reverse=True)
+    if strategy == "momentum":
+        picks.sort(key=lambda r: r["mom"], reverse=True)
+    else:
+        picks.sort(key=lambda r: r["3년 평균 ROE(%)"], reverse=True)
     for rank, r in enumerate(picks, 1):
         r["순위"] = rank
     picks_cap = sum(r["common_cap"] for r in picks_priced)
@@ -615,6 +704,7 @@ def run_backtest(base_month, limit=None, weight="equal", max_debt=None):
         "universe": universe, "candidates": candidates, "low_pbr": low_pbr, "picks": picks,
         "pbr_limit": pbr_limit, "roe_limit": roe_limit,
         "weight": weight, "max_debt": max_debt, "debt_missing": debt_missing,
+        "strategy": strategy, "mom_limit": mom_limit, "mom_missing": mom_missing, "mom_dropped": mom_dropped,
         "strategy_net": portfolio(picks_priced, lambda r: r["net"], weight),
         "strategy_gross": portfolio(picks_priced, lambda r: r["gross"], weight),
         "all_net": portfolio(priced, lambda r: r["net"], weight),
@@ -653,6 +743,12 @@ def print_summary(res):
           f" (PBR ≤ {res['pbr_limit']:.2f}) → ROE 상위 {ROE_RATIO:.0%} {len(res['picks'])}개"
           f" (ROE ≥ {res['roe_limit']:.1f}%)")
 
+    if res["strategy"] == "momentum":
+        print(f"전략 momentum: 대상 {len(res['candidates'])}개 중 모멘텀 없음 {len(res['mom_missing'])}개 → "
+              f"12-1 모멘텀 상위 {MOMENTUM_RATIO:.0%} {len(res['picks'])}개 (모멘텀 ≥ {res['mom_limit'] * 100:.1f}%)")
+    elif res["strategy"] == "value_mom":
+        print(f"전략 value_mom: value 선별 중 모멘텀 ≤ 0 제외 {len(res['mom_dropped'])}개, "
+              f"모멘텀 없음(제외 안 함) {len(res['mom_missing'])}개 → {len(res['picks'])}개")
     if res["max_debt"] is not None:
         print(f"부채비율 > {res['max_debt']:g}% 제외 {res['excluded']['부채비율 초과']}개, "
               f"부채 데이터 없음(제외 안 함) {len(res['debt_missing'])}개"
@@ -660,8 +756,8 @@ def print_summary(res):
 
     print(f"\n요약 ({dash(res['base_date'])} → {dash(res['end_date'])}, {WEIGHTS[res['weight']]} 매수 후 보유)")
     table = [
-        (f"저PBR·고ROE {len(res['picks'])}개 (비용 후)", res["strategy_net"]),
-        (f"저PBR·고ROE {len(res['picks'])}개 (비용 전)", res["strategy_gross"]),
+        (f"{STRATEGIES[res['strategy']]} {len(res['picks'])}개 (비용 후)", res["strategy_net"]),
+        (f"{STRATEGIES[res['strategy']]} {len(res['picks'])}개 (비용 전)", res["strategy_gross"]),
         (f"후보 {len(res['candidates'])}개 전체 {WEIGHTS[res['weight']]} (비용 후)", res["all_net"]),
         ("KOSPI 지수", res["kospi"]),
         ("예금 (기준금리, 단리·세전)", res["deposit"]),
@@ -704,6 +800,8 @@ def yearly_row(res):
         "가격 없음(후보)": len(res["no_price"]), "기준일 이후 정정 제외": res["excluded"]["기준일 이후 정정"],
         **({"부채비율 기준(%)": res["max_debt"], "부채비율 초과 제외": res["excluded"]["부채비율 초과"],
             "부채 데이터 없음(후보)": len(res["debt_missing"])} if res["max_debt"] is not None else {}),
+        **({"모멘텀 기준(%)": pct(res["mom_limit"]), "모멘텀 ≤ 0 제외(value 선별 중)": len(res["mom_dropped"]),
+            "모멘텀 없음": len(res["mom_missing"])} if res["strategy"] != "value" else {}),
     }
 
 
@@ -756,10 +854,11 @@ def set_request_timeout(seconds):
     requests.Session.request = request
 
 
-def output_name(path, weight, max_debt=None):
+def output_name(path, weight, max_debt=None, strategy="value"):
     """기본(동일 비중, 부채 필터 없음) 파일을 덮어쓰지 않게 옵션별로 이름 끝에 _cap, _debt200 등을 붙인다."""
     root, ext = os.path.splitext(path)
-    suffix = ("" if weight == "equal" else f"_{weight}") + ("" if max_debt is None else f"_debt{max_debt:g}")
+    suffix = (("" if strategy == "value" else f"_{strategy}") + ("" if weight == "equal" else f"_{weight}")
+              + ("" if max_debt is None else f"_debt{max_debt:g}"))
     return f"{root}{suffix}{ext}"
 
 
@@ -772,8 +871,11 @@ def main():
                         help="equal = 동일 비중(기본), cap = 기준일 시가총액 가중 (결과는 *_cap.csv)")
     parser.add_argument("--max-debt", type=float, metavar="N",
                         help="부채비율이 N%%를 넘는 회사는 선별 전에 제외 (예: 200 → 결과는 *_debt200.csv)")
+    parser.add_argument("--strategy", choices=STRATEGIES, default="value",
+                        help="value = 저PBR·고ROE(기본), momentum = 12-1 모멘텀 상위 10%%, "
+                             "value_mom = value 중 모멘텀 ≤ 0 제외 (결과는 *_momentum.csv, *_value_mom.csv)")
     args = parser.parse_args()
-    name = lambda path: output_name(path, args.weight, args.max_debt)  # noqa: E731
+    name = lambda path: output_name(path, args.weight, args.max_debt, args.strategy)  # noqa: E731
     picks_csv, universe_csv, yearly_csv = name(PICKS_CSV), name(UNIVERSE_CSV), name(YEARLY_CSV)
     picks_all_csv, universe_all_csv = name(PICKS_ALL_CSV), name(UNIVERSE_ALL_CSV)
     picks_header = PICKS_HEADER if args.weight == "equal" else PICKS_CAP_HEADER
@@ -782,6 +884,10 @@ def main():
         picks_header = picks_header + DEBT_COLUMNS
         universe_header = UNIVERSE_HEADER + DEBT_COLUMNS
         yearly_header = YEARLY_HEADER + YEARLY_DEBT_COLUMNS
+    if args.strategy != "value":
+        picks_header = picks_header + MOMENTUM_COLUMNS
+        universe_header = universe_header + MOMENTUM_COLUMNS
+        yearly_header = yearly_header + YEARLY_MOMENTUM_COLUMNS
     sys.stdout.reconfigure(line_buffering=True)
     set_request_timeout(REQUEST_TIMEOUT)
 
@@ -792,7 +898,7 @@ def main():
                  "를 입력한 뒤 같은 터미널에서 실행하거나, .env에 두 줄을 넣어 주세요.")
 
     if not args.years:
-        res = run_backtest(args.base, args.limit, args.weight, args.max_debt)
+        res = run_backtest(args.base, args.limit, args.weight, args.max_debt, args.strategy)
         print_summary(res)
         save_csv(picks_csv, picks_header, res["picks"])
         save_csv(universe_csv, universe_header, res["universe"])
@@ -804,7 +910,7 @@ def main():
     results = []
     try:
         for year in range(first, last + 1):
-            res = run_backtest(f"{year}12", args.limit, args.weight, args.max_debt)
+            res = run_backtest(f"{year}12", args.limit, args.weight, args.max_debt, args.strategy)
             print_summary(res)
             results.append(res)
     finally:  # DART 한도 등으로 중간에 멈춰도 끝난 해까지는 저장 (다시 실행하면 캐시로 이어감)
