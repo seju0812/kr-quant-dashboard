@@ -28,6 +28,7 @@ REPORT_NAMES = {"11011": "사업보고서", "11012": "반기보고서", "11013":
 
 CACHE_DIR = "dart_cache"
 NO_DATA_TTL = 24 * 60 * 60   # '데이터 없음(013)' 응답은 하루만 믿는다 (곧 공시될 수 있으므로)
+NO_DATA_FINAL_AGE = 2        # 단, 올해보다 2년 이상 지난 회계연도의 '데이터 없음'은 계속 믿는다 (이제 새로 공시될 일이 없음)
 REQUEST_DELAY = 0.1          # 실제 DART 호출 전에 쉬는 시간(초). 캐시에서 읽을 때는 쉬지 않는다
 MAX_TRIES = 3                # 응답이 늦거나 끊기면 다시 시도하는 최대 횟수
 FS_NAMES = {"CFS": "연결", "OFS": "별도"}
@@ -76,7 +77,7 @@ def cache_path(corp_code, year, reprt_code, fs_div="CFS"):
     return os.path.join(CACHE_DIR, f"{corp_code}_{year}_{reprt_code}_{fs_div}.json.gz")
 
 
-def read_cache(path):
+def read_cache(path, year):
     """쓸 수 있는 캐시면 DART 응답(dict), 없거나 오래됐거나 깨졌으면 None."""
     if not os.path.exists(path):
         return None
@@ -87,8 +88,10 @@ def read_cache(path):
         return None  # 저장 도중 멈춰서 깨진 파일 등 → 다시 받는다
     if data.get("status") == "000":
         return data
+    if int(year) <= datetime.date.today().year - NO_DATA_FINAL_AGE:
+        return data  # 오래된 회계연도의 '데이터 없음'은 만료 없이 재사용
     if time.time() - os.path.getmtime(path) < NO_DATA_TTL:
-        return data  # '데이터 없음'은 하루 동안만 재사용
+        return data  # 최근 회계연도의 '데이터 없음'은 하루 동안만 재사용
     return None
 
 
@@ -125,7 +128,7 @@ def fetch_statements(corp_code, year, reprt_code, fs_div="CFS"):
     """
     label = f"{year}년 {REPORT_NAMES[reprt_code]} {FS_NAMES[fs_div]}"
     path = cache_path(corp_code, year, reprt_code, fs_div)
-    data = read_cache(path)
+    data = read_cache(path, year)
 
     if data is None:
         params = {
@@ -146,7 +149,15 @@ def fetch_statements(corp_code, year, reprt_code, fs_div="CFS"):
         raise DartLimitError(f"DART 사용 불가 ({status}: {data.get('message')})")
     if status != "000":
         raise DartError(f"{label} 조회 실패 ({status}: {data.get('message')})")
-    return tuple(data["list"])
+    return tuple(normalize_ids(row) for row in data["list"])
+
+
+def normalize_ids(row):
+    """예전 보고서(2015~2016년경)는 'ifrs_ProfitLoss'처럼 옛 접두어를 쓴다 → 'ifrs-full_'로 통일."""
+    account_id = row.get("account_id", "")
+    if account_id.startswith("ifrs_"):
+        row = {**row, "account_id": "ifrs-full_" + account_id[len("ifrs_"):]}
+    return row
 
 
 NOT_STANDARD = "-표준계정코드 미사용-"

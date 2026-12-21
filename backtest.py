@@ -1,22 +1,26 @@
 """저PBR·고ROE 선별(screen.py 규칙)을 과거 기준일로 되돌려 1년 수익률을 확인한다.
 
-  .venv/bin/python backtest.py              # 전체
-  .venv/bin/python backtest.py --limit 20   # 앞 20개 회사로만 시험 (선별·수익률은 참고용)
+  .venv/bin/python backtest.py                    # 기준일 = BASE_MONTH(2025년 12월) 첫 거래일
+  .venv/bin/python backtest.py --base 202212      # 다른 달
+  .venv/bin/python backtest.py --years 2016-2025  # 해마다 12월 첫 거래일 기준으로 반복
+  .venv/bin/python backtest.py --limit 20         # 앞 20개 회사로만 시험
 
-기준일 = BASE_MONTH의 첫 거래일. 그날 장 마감 때 알 수 있던 정보만 쓴다.
+기준일 = 그 달의 첫 거래일. 그날 장 마감 때 알 수 있던 정보만 쓴다.
   - 종목 목록·시가총액: 기준일의 KOSPI 상장 종목과 종가 기준 시가총액 (KRX)
   - 재무제표: DART 접수번호(rcept_no) 앞 8자리 = 접수일. 기준일 이전 접수 보고서만 쓴다.
               나중에 정정공시가 나와 DART에 정정본만 남은 보고서는 원본을 볼 수 없어서
               더 오래된 보고서로 내려가거나(자기자본·TTM), 그 회사를 제외한다(ROE).
-  - ROE: ROE_LAST_YEAR까지 ROE_YEARS개 사업보고서, 기초·기말 평균 지배주주지분 (ttm.py와 같은 방식)
+  - ROE: 기준일 전년까지 ROE_YEARS개 사업보고서, 기초·기말 평균 지배주주지분 (ttm.py와 같은 방식).
+         DART 전체 재무제표는 DART_FIRST_YEAR 사업보고서부터 있어서, 그 이전 해는 빼고 있는 해만 평균
   - PBR: 기준일 시가총액(보통주+우선주) ÷ 기준일 전에 공시된 가장 최근 지배주주지분
   - 적자 제외: 기준일 전에 공시된 가장 최근 분기 기준 TTM 지배주주 순이익 ≤ 0
+               (작년 같은 분기 보고서가 없으면 더 이전 보고서 → 마지막엔 직전 사업보고서 연간 순이익)
   - 금융업: DART 업종 코드 64~66 (649 지주회사는 위 재무상태표의 유동자산 구분으로 판단)
 
 선별된 종목을 기준일 종가에 같은 금액씩 사서 HOLD_YEARS년 뒤(또는 최신 거래일) 종가에 판다.
   - 매수·매도 때 각각 BUY_COST, SELL_COST를 뗀다
   - 그 사이 상장폐지된 종목은 −100%
-  - 비교: KOSPI 지수, macro.csv 기준금리로 굴린 예금(단리, 세전)
+  - 비교: 후보(선별 전 대상) 전체 동일 비중, KOSPI 지수, macro.csv 기준금리로 굴린 예금(단리, 세전)
 
 주가 출처 (pykrx):
   - 종목 목록·시가총액·KOSPI 지수·상장 여부: KRX 정보데이터시스템 → 로그인 필요.
@@ -25,15 +29,19 @@
 """
 
 import argparse
+import contextlib
 import csv
 import datetime
 import gzip
+import io
 import json
 import os
 import statistics
 import sys
+import time
 import warnings
 
+import requests
 from dotenv import load_dotenv
 
 load_dotenv()  # pykrx가 KRX_ID, KRX_PW 환경 변수를 읽으므로 import 전에 불러온다
@@ -52,8 +60,8 @@ BASE_MONTH = "202512"    # 이 달의 첫 거래일이 기준일(매수일)
 HOLD_YEARS = 1           # 보유 기간
 BUY_COST = 0.003         # 매수 비용 0.3%
 SELL_COST = 0.003        # 매도 비용 0.3%
-ROE_LAST_YEAR = 2024     # ROE에 쓰는 마지막 사업연도 (2022~2024)
-ROE_YEARS = 3
+ROE_YEARS = 3            # 기준일 전년까지 몇 개 사업보고서로 ROE 평균을 낼지
+DART_FIRST_YEAR = 2015   # DART 전체 재무제표(fnlttSinglAcntAll)가 있는 첫 사업연도
 CALENDAR_TICKER = "005930"  # 거래일 달력을 만들 때 쓰는 종목 (삼성전자)
 KOSPI_INDEX = "1001"        # KRX 지수 코드: 코스피
 
@@ -61,13 +69,22 @@ KRX_CACHE = "krx_cache"
 MACRO_CSV = "macro.csv"
 PICKS_CSV = "backtest_picks.csv"
 UNIVERSE_CSV = "backtest_universe.csv"
+YEARLY_CSV = "backtest_yearly.csv"
+PICKS_ALL_CSV = "backtest_picks_all.csv"
+UNIVERSE_ALL_CSV = "backtest_universe_all.csv"
 
-PICKS_HEADER = ["순위", "종목코드", "회사명", "업종코드", "PBR", "3년 평균 ROE(%)", "TTM 순이익(억원)",
+PICKS_HEADER = ["기준일", "순위", "종목코드", "회사명", "업종코드", "PBR", "3년 평균 ROE(%)", "TTM 순이익(억원)",
                 "시가총액(억원)", "매수일", "매수가", "매도일", "매도가", "상태",
                 "수익률(비용 전 %)", "수익률(비용 후 %)", "사용 공시 최신 접수일"]
-UNIVERSE_HEADER = ["종목코드", "회사명", "업종코드", "시가총액(억원)", "지배주주지분(억원)", "자기자본 출처",
-                   "PBR", "TTM 순이익(억원)", "TTM 출처", "3년 평균 ROE(%)", "사용 공시 최신 접수일",
-                   "결과", "이유"]
+UNIVERSE_HEADER = ["기준일", "종목코드", "회사명", "업종코드", "시가총액(억원)", "지배주주지분(억원)", "자기자본 출처",
+                   "PBR", "TTM 순이익(억원)", "TTM 출처", "3년 평균 ROE(%)", "ROE 연도", "사용 공시 최신 접수일",
+                   "결과", "이유", "상태", "수익률(비용 후 %)"]
+YEARLY_HEADER = ["기준일", "종료일", "기준금리 시작(%)", "기준금리 끝(%)", "기준금리 변화(%p)",
+                 "ROE 연도", "대상 수", "선별 수", "PBR 기준", "ROE 기준(%)",
+                 "전략(비용 후 %)", "전략(비용 전 %)", "후보 전체(비용 후 %)", "KOSPI(%)", "예금(%)",
+                 "전략−KOSPI(%p)", "전략−후보(%p)", "전략(상폐=마지막가 %)", "후보 전체(상폐=마지막가 %)",
+                 "상장폐지(선별)", "상장폐지(후보)", "가격 없음(후보)",
+                 "기준일 이후 정정 제외"]
 
 # 분기 보고서의 손익 누적 칸: 3분기·반기는 thstrm_add_amount(누적), 1분기는 thstrm_amount(3개월 = 누적)
 CUM_FIELD = {"11014": "thstrm_add_amount", "11012": "thstrm_add_amount", "11013": "thstrm_amount"}
@@ -87,6 +104,10 @@ class LookAheadError(DartError):
 
 def ymd(d):
     return d.strftime("%Y%m%d")
+
+
+def to_date(text):
+    return datetime.date(int(text[:4]), int(text[4:6]), int(text[6:]))
 
 
 def dash(text):
@@ -113,6 +134,12 @@ def recent_periods(base_date):
     return periods
 
 
+def roe_years(base_date):
+    """기준일 전년까지 ROE_YEARS개 사업연도 중 DART에 있는 해."""
+    last = int(base_date[:4]) - 1
+    return [y for y in range(last - ROE_YEARS + 1, last + 1) if y >= DART_FIRST_YEAR]
+
+
 # ---------------------------------------------------------------
 # KRX / 네이버 주가 (pykrx) + 캐시
 # ---------------------------------------------------------------
@@ -126,7 +153,8 @@ def cached(name, fetch):
     if os.path.exists(path):
         with gzip.open(path, "rt", encoding="utf-8") as f:
             return json.load(f)
-    data = fetch()
+    with contextlib.redirect_stdout(io.StringIO()):  # pykrx의 로그인·오류 안내문은 숨긴다
+        data = fetch()
     if data:
         os.makedirs(KRX_CACHE, exist_ok=True)
         tmp = path + ".tmp"
@@ -137,10 +165,17 @@ def cached(name, fetch):
 
 
 def closes(ticker, start, end):
-    """네이버 수정주가 종가 [(YYYYMMDD, 종가), ...]. 로그인 없이 받을 수 있다."""
+    """네이버 수정주가 종가 [(YYYYMMDD, 종가), ...]. 로그인 없이 받을 수 있다. 못 받으면 []."""
     def fetch():
-        df = stock.get_market_ohlcv(start, end, ticker)
-        return [[ymd(d), float(c)] for d, c in zip(df.index, df["종가"])] if len(df) else []
+        for attempt in range(3):  # 네이버 응답이 가끔 비거나 끊겨서 세 번까지 시도
+            try:
+                df = stock.get_market_ohlcv(start, end, ticker)
+                if len(df):
+                    return [[ymd(d), float(c)] for d, c in zip(df.index, df["종가"])]
+            except Exception:
+                pass
+            time.sleep(1 + attempt)
+        return []
     # 과거 구간만 영구 캐시. 오늘이 들어간 구간은 날짜까지 이름에 넣어 매일 새로 받는다
     suffix = "" if end < ymd(datetime.date.today()) else "_" + ymd(datetime.date.today())
     return cached(f"ohlcv_{ticker}_{start}_{end}{suffix}", fetch)
@@ -214,6 +249,8 @@ def require_before(corp_code, year, reprt_code, base_date, used):
 def filed_reports(corp_code, base_date):
     """기준일 이전에 접수된 보고서를 최근 것부터 차례로 (연도, 보고서 코드)."""
     for year, reprt_code in recent_periods(base_date):
+        if year < DART_FIRST_YEAR or (year == DART_FIRST_YEAR and reprt_code != "11011"):
+            continue  # DART에 없는 기간은 부르지 않는다
         try:
             date = filed_date(corp_code, year, reprt_code)
         except DartLimitError:
@@ -243,26 +280,35 @@ def pit_ttm(corp_code, base_date, used):
     """기준일 전에 공시된 가장 최근 보고서 기준 TTM 지배주주 순이익.
 
     분기·반기 보고서면 TTM = 올해 누적 + (작년 연간 − 작년 같은 기간 누적), 사업보고서면 연간 그대로.
+    작년 같은 기간 보고서가 없거나 기준일 이후 정정됐으면 그다음 최근 보고서로 내려간다.
     """
+    last_error = None
     for year, reprt_code in filed_reports(corp_code, base_date):
         if reprt_code == "11011":
             used.append(filed_date(corp_code, year, reprt_code))
             return ttm.owners_profit(corp_code, year, "11011", "thstrm_amount")["amount"], label(year, "11011")
         field = CUM_FIELD[reprt_code]
-        require_before(corp_code, year, reprt_code, base_date, used)
-        require_before(corp_code, year - 1, "11011", base_date, used)
-        require_before(corp_code, year - 1, reprt_code, base_date, used)
-        this_cum = ttm.owners_profit(corp_code, year, reprt_code, field)["amount"]
-        last_annual = ttm.owners_profit(corp_code, year - 1, "11011", "thstrm_amount")["amount"]
-        last_cum = ttm.owners_profit(corp_code, year - 1, reprt_code, field)["amount"]
+        dates = []
+        try:
+            for y, rc in ((year, reprt_code), (year - 1, "11011"), (year - 1, reprt_code)):
+                require_before(corp_code, y, rc, base_date, dates)
+            this_cum = ttm.owners_profit(corp_code, year, reprt_code, field)["amount"]
+            last_annual = ttm.owners_profit(corp_code, year - 1, "11011", "thstrm_amount")["amount"]
+            last_cum = ttm.owners_profit(corp_code, year - 1, reprt_code, field)["amount"]
+        except DartLimitError:
+            raise
+        except DartError as e:
+            last_error = e
+            continue
+        used.extend(dates)
         return this_cum + last_annual - last_cum, f"{label(year, reprt_code)} 기준"
-    raise DartError("기준일 이전에 공시된 손익계산서가 없음")
+    raise last_error or DartError("기준일 이전에 공시된 손익계산서가 없음")
 
 
-def pit_roe(corp_code, base_date, used):
-    """ROE_LAST_YEAR까지 ROE_YEARS개 사업보고서 ROE(%) 평균. ttm.roe_history와 같은 계산."""
+def pit_roe(corp_code, base_date, years, used):
+    """years 사업보고서 ROE(%) 평균. ttm.roe_history와 같은 계산."""
     roes = []
-    for year in range(ROE_LAST_YEAR - ROE_YEARS + 1, ROE_LAST_YEAR + 1):
+    for year in years:
         require_before(corp_code, year, "11011", base_date, used)
         profit = ttm.owners_profit(corp_code, year, "11011", "thstrm_amount")["amount"]
         end_equity = ttm.owners_equity(corp_code, year, "11011", "thstrm_amount")["amount"]
@@ -310,9 +356,9 @@ def eok(won):
     return "" if won is None else round(won / 1e8)
 
 
-def evaluate(code, info, caps, base_date):
+def evaluate(code, info, caps, base_date, years):
     """한 회사의 기준일 지표. 결과 dict (제외면 '결과'에 이유)."""
-    row = {"종목코드": code, "회사명": info["name"], "결과": "", "이유": ""}
+    row = {"기준일": dash(base_date), "종목코드": code, "회사명": info["name"], "결과": "", "이유": ""}
     used = []
     try:
         corp_code, _ = ttm.find_corp_code(code)
@@ -321,10 +367,17 @@ def evaluate(code, info, caps, base_date):
         market_cap = caps[code][1] + sum(caps[p][1] for p in info["preferred"] if p in caps)
         row["시가총액(억원)"] = eok(market_cap)
 
+        # 은행·보험·증권(649 지주 제외)은 재무제표 없이 업종 코드만으로 금융업 판단
+        # (예전 해에는 DART에 금융회사 전체 재무제표가 없는 경우가 많다)
+        induty = ttm.company_info(corp_code).get("induty_code", "")
+        row["업종코드"] = induty
+        if induty.startswith(FINANCIAL_PREFIXES) and not induty.startswith("649"):
+            row.update({"결과": "제외", "이유": "금융업"})
+            return row
+
         equity, equity_source, current_assets = pit_equity(corp_code, base_date, used)
         row.update({"지배주주지분(억원)": eok(equity), "자기자본 출처": equity_source})
         financial, induty = is_financial(corp_code, current_assets)
-        row["업종코드"] = induty
         if financial:
             row.update({"결과": "제외", "이유": "금융업"})
             return row
@@ -338,7 +391,8 @@ def evaluate(code, info, caps, base_date):
             row.update({"결과": "제외", "이유": "TTM 적자"})
             return row
 
-        row["3년 평균 ROE(%)"] = round(pit_roe(corp_code, base_date, used), 2)
+        row["3년 평균 ROE(%)"] = round(pit_roe(corp_code, base_date, years, used), 2)
+        row["ROE 연도"] = f"{years[0]}~{years[-1]}" if len(years) > 1 else str(years[0])
         row["결과"] = "대상"
     except DartLimitError:
         raise
@@ -361,42 +415,155 @@ def price_on_or_before(series, date):
 
 
 def stock_return(code, base_date, end_date, still_listed):
-    """(매수일, 매수가, 매도일, 매도가, 상태, 비용 전 수익률, 비용 후 수익률)."""
-    series = closes(code, add_years(base_date, -1)[:6] + "01", end_date)
+    """종목 하나를 기준일에 사서 종료일에 판 결과 dict. 가격을 못 구하면 KrxError."""
+    start = ymd(to_date(base_date) - datetime.timedelta(days=31))  # 기준일에 거래정지였을 때를 위해 한 달 전부터
+    series = closes(code, start, end_date)
     buy_day, buy = price_on_or_before(series, base_date)
+    result = {"매수일": dash(buy_day) if buy_day else "", "매수가": buy or ""}
     if code not in still_listed:
-        last_day = series[-1][0] if series else ""
-        return buy_day, buy, last_day, None, f"상장폐지 (마지막 거래 {dash(last_day) if last_day else '?'})", -1.0, -1.0
-    sell_day, sell = price_on_or_before(series, end_date)
-    if not buy or not sell:
-        raise KrxError(f"{code} 종가를 찾지 못함")
-    status = "보유" if sell_day == end_date else f"거래정지 추정 (마지막 거래 {dash(sell_day)})"
-    gross = sell / buy - 1
-    net = (1 - BUY_COST) * (sell / buy) * (1 - SELL_COST) - 1
-    return buy_day, buy, sell_day, sell, status, gross, net
+        last_day, last = series[-1] if series else ("", None)
+        result.update({"매도일": dash(last_day) if last_day else "", "매도가": "", "gross": -1.0, "net": -1.0,
+                       "상태": f"상장폐지 (마지막 거래 {dash(last_day) if last_day else '?'})"})
+        # 참고용: 합병·공개매수로 폐지되면 보통 마지막 가격 근처 가치를 받는다 → 마지막 거래가에 팔았다고 보면
+        if buy and last:
+            result["net_last"] = (1 - BUY_COST) * (last / buy) * (1 - SELL_COST) - 1
+    else:
+        sell_day, sell = price_on_or_before(series, end_date)
+        if not buy or not sell:
+            raise KrxError(f"{code} 종가를 찾지 못함")
+        result.update({
+            "매도일": dash(sell_day), "매도가": sell,
+            "상태": "보유" if sell_day == end_date else f"거래정지 추정 (마지막 거래 {dash(sell_day)})",
+            "gross": sell / buy - 1,
+            "net": (1 - BUY_COST) * (sell / buy) * (1 - SELL_COST) - 1,
+        })
+        result["net_last"] = result["net"]
+    result["수익률(비용 전 %)"] = pct(result["gross"])
+    result["수익률(비용 후 %)"] = pct(result["net"])
+    return result
 
 
-def deposit_return(base_date, end_date):
-    """macro.csv 기준금리로 굴린 예금 수익률 (단리, 실제 일수/365, 세전).
-
-    하루하루 '그 달 초에 적용되던 금리' = 전달 말 기준금리를 쓴다 (월 중간 변경은 다음 달부터 반영).
-    """
+def load_rates():
     rates = {}
     with open(MACRO_CSV, encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
             if r["base_rate"]:
                 rates[r["날짜"]] = float(r["base_rate"])
-    day = datetime.date(int(base_date[:4]), int(base_date[4:6]), int(base_date[6:]))
-    end = datetime.date(int(end_date[:4]), int(end_date[4:6]), int(end_date[6:]))
-    total, used = 0.0, set()
+    return rates
+
+
+def rate_at(rates, day):
+    """그날 적용되던 기준금리 ≈ 전달 말 기준금리."""
+    prev = (day.replace(day=1) - datetime.timedelta(days=1)).strftime("%Y-%m")
+    if prev not in rates:
+        raise SystemExit(f"{MACRO_CSV}에 {prev} 기준금리가 없습니다. ecos.py를 다시 실행하세요.")
+    return rates[prev]
+
+
+def deposit_return(base_date, end_date):
+    """macro.csv 기준금리로 굴린 예금 수익률 (단리, 실제 일수/365, 세전), 시작·끝 금리.
+
+    하루하루 '그 달 초에 적용되던 금리' = 전달 말 기준금리를 쓴다 (월 중간 변경은 다음 달부터 반영).
+    """
+    rates = load_rates()
+    day, end = to_date(base_date), to_date(end_date)
+    total = 0.0
     while day < end:
-        prev = (day.replace(day=1) - datetime.timedelta(days=1)).strftime("%Y-%m")
-        if prev not in rates:
-            raise SystemExit(f"{MACRO_CSV}에 {prev} 기준금리가 없습니다. ecos.py를 다시 실행하세요.")
-        total += rates[prev] / 100 / 365
-        used.add((prev, rates[prev]))
+        total += rate_at(rates, day) / 100 / 365
         day += datetime.timedelta(days=1)
-    return total, sorted(used)
+    return total, rate_at(rates, to_date(base_date)), rate_at(rates, to_date(end_date))
+
+
+def pct(x):
+    return "" if x is None else round(x * 100, 2)
+
+
+# ---------------------------------------------------------------
+# 한 기준일 백테스트
+# ---------------------------------------------------------------
+
+def run_backtest(base_month, limit=None):
+    """base_month 첫 거래일 기준 백테스트. 결과 dict."""
+    started = time.time()
+    base_date = trading_days(base_month + "01", base_month + "31")[0]
+    target = add_years(base_date, HOLD_YEARS)
+    end_date = trading_days(base_date, min(target, ymd(datetime.date.today())))[-1]
+    years = roe_years(base_date)
+    print(f"\n=== 기준일(매수) {dash(base_date)} → 종료일(매도) {dash(end_date)}"
+          f"{'' if end_date == target else f' (목표 {dash(target)} 이전 마지막 거래일)'}"
+          f", ROE {years[0]}~{years[-1]} ({len(years)}년) ===")
+
+    # 1) 기준일 KOSPI 종목·시가총액
+    tickers = listed_tickers(base_date, "KOSPI")
+    caps = market_caps(base_date)
+    commons = common_stocks(tickers)
+    codes = sorted(commons)[:limit] if limit else sorted(commons)
+    print(f"기준일 KOSPI {len(tickers)}개 종목 → 우선주 제외 {len(commons)}개 회사"
+          f"{f' 중 앞 {len(codes)}개만' if limit else ''}")
+
+    # 2) 회사별 지표 (기준일 이전 공시만)
+    universe = []
+    for i, code in enumerate(codes, 1):
+        universe.append(evaluate(code, commons[code], caps, base_date, years))
+        if i % 100 == 0 or i == len(codes):
+            print(f"  재무 [{i}/{len(codes)}] {time.time() - started:.0f}초")
+
+    # 3) 선별 (screen.py와 같은 규칙)
+    candidates = [r for r in universe if r["결과"] == "대상"]
+    if not candidates:
+        raise KrxError("대상 회사가 없습니다.")
+    low_pbr, pbr_limit = take_lowest(candidates, "PBR", PBR_RATIO)
+    picks, roe_limit = take_highest(low_pbr, "3년 평균 ROE(%)", ROE_RATIO)
+    picked = {r["종목코드"] for r in picks}
+    low = {r["종목코드"] for r in low_pbr}
+    for r in candidates:
+        r["결과"] = "선별" if r["종목코드"] in picked else "탈락"
+        r["이유"] = "" if r["종목코드"] in picked else ("ROE 기준 미달" if r["종목코드"] in low else "PBR 기준 초과")
+
+    # 4) 수익률: 후보 전체를 계산하고, 선별 종목은 그 안에서 꺼낸다
+    still_listed = {}
+    for market in ("KOSPI", "KOSDAQ", "KONEX"):
+        still_listed.update(listed_tickers(end_date, market))
+    no_price = []
+    for i, r in enumerate(candidates, 1):
+        try:
+            r.update(stock_return(r["종목코드"], base_date, end_date, still_listed))
+        except KrxError:
+            r["상태"] = "가격 없음 (평균에서 뺌)"
+            no_price.append(r)
+        if i % 100 == 0 or i == len(candidates):
+            print(f"  주가 [{i}/{len(candidates)}] {time.time() - started:.0f}초")
+    priced = [r for r in candidates if "net" in r]
+    picks_priced = [r for r in picks if "net" in r]
+    picks.sort(key=lambda r: r["3년 평균 ROE(%)"], reverse=True)
+    for rank, r in enumerate(picks, 1):
+        r["순위"] = rank
+
+    index = kospi_closes(base_date, end_date)
+    kospi = price_on_or_before(index, end_date)[1] / price_on_or_before(index, base_date)[1] - 1
+    deposit, rate_start, rate_end = deposit_return(base_date, end_date)
+
+    excluded = [r for r in universe if r["결과"] == "제외"]
+    return {
+        "base_date": base_date, "end_date": end_date, "years": years,
+        "universe": universe, "candidates": candidates, "low_pbr": low_pbr, "picks": picks,
+        "pbr_limit": pbr_limit, "roe_limit": roe_limit,
+        "strategy_net": statistics.mean(r["net"] for r in picks_priced),
+        "strategy_gross": statistics.mean(r["gross"] for r in picks_priced),
+        "all_net": statistics.mean(r["net"] for r in priced),
+        "strategy_net_last": statistics.mean(r.get("net_last", r["net"]) for r in picks_priced),
+        "all_net_last": statistics.mean(r.get("net_last", r["net"]) for r in priced),
+        "kospi": kospi, "deposit": deposit, "rate_start": rate_start, "rate_end": rate_end,
+        "excluded": {
+            "금융업": sum(r["이유"] == "금융업" for r in excluded),
+            "TTM 적자": sum(r["이유"] == "TTM 적자" for r in excluded),
+            "기준일 이후 정정": sum("≥ 기준일" in r["이유"] for r in excluded),
+            "계산 실패": sum(r["이유"].startswith("계산 실패") and "≥ 기준일" not in r["이유"] for r in excluded),
+        },
+        "no_price": no_price,
+        "delisted_picks": sum(r.get("상태", "").startswith("상장폐지") for r in picks),
+        "delisted_all": sum(r.get("상태", "").startswith("상장폐지") for r in candidates),
+    }
 
 
 # ---------------------------------------------------------------
@@ -410,15 +577,116 @@ def save_csv(path, header, rows):
         writer.writerows(rows)
 
 
-def pct(x):
-    return "" if x is None else round(x * 100, 2)
+def print_summary(res):
+    ex = res["excluded"]
+    print(f"\n제외 {sum(ex.values())}개 (" + ", ".join(f"{k} {v}" for k, v in ex.items()) + ")"
+          f" → 대상 {len(res['candidates'])}개 → PBR 하위 {PBR_RATIO:.0%} {len(res['low_pbr'])}개"
+          f" (PBR ≤ {res['pbr_limit']:.2f}) → ROE 상위 {ROE_RATIO:.0%} {len(res['picks'])}개"
+          f" (ROE ≥ {res['roe_limit']:.1f}%)")
+
+    print(f"\n요약 ({dash(res['base_date'])} → {dash(res['end_date'])}, 동일 비중 매수 후 보유)")
+    table = [
+        (f"저PBR·고ROE {len(res['picks'])}개 (비용 후)", res["strategy_net"]),
+        (f"저PBR·고ROE {len(res['picks'])}개 (비용 전)", res["strategy_gross"]),
+        (f"후보 {len(res['candidates'])}개 전체 동일비중 (비용 후)", res["all_net"]),
+        ("KOSPI 지수", res["kospi"]),
+        ("예금 (기준금리, 단리·세전)", res["deposit"]),
+    ]
+    for name, value in table:
+        print(f"  {name:<30} {value * 100:>8.2f}%")
+    for name, other in (("KOSPI", res["kospi"]), ("후보 전체", res["all_net"]), ("예금", res["deposit"])):
+        print(f"  {'초과수익 vs ' + name:<30} {(res['strategy_net'] - other) * 100:>8.2f}%p")
+
+    nets = [r["net"] for r in res["picks"] if "net" in r]
+    best = max((r for r in res["picks"] if "net" in r), key=lambda r: r["net"])
+    worst = min((r for r in res["picks"] if "net" in r), key=lambda r: r["net"])
+    print(f"\n  선별 {len(res['picks'])}개: 상승 {sum(n > 0 for n in nets)}개, 하락 {sum(n <= 0 for n in nets)}개, "
+          f"상장폐지 {res['delisted_picks']}개, KOSPI 이긴 종목 {sum(n > res['kospi'] for n in nets)}개")
+    print(f"  중앙값 {statistics.median(nets) * 100:.2f}%, "
+          f"최고 {best['회사명']} {best['net'] * 100:.2f}%, 최저 {worst['회사명']} {worst['net'] * 100:.2f}%")
+    print(f"  후보 전체: 상장폐지 {res['delisted_all']}개, 가격 없음 {len(res['no_price'])}개")
+    print(f"  (참고) 상장폐지를 −100% 대신 마지막 거래가로 치면: 전략 {res['strategy_net_last'] * 100:.2f}%, "
+          f"후보 전체 {res['all_net_last'] * 100:.2f}%")
+    print(f"  비용: 매수 {BUY_COST:.1%} + 매도 {SELL_COST:.1%}, "
+          f"기준금리 {res['rate_start']:.2f}% → {res['rate_end']:.2f}%")
+
+
+def yearly_row(res):
+    return {
+        "기준일": dash(res["base_date"]), "종료일": dash(res["end_date"]),
+        "기준금리 시작(%)": res["rate_start"], "기준금리 끝(%)": res["rate_end"],
+        "기준금리 변화(%p)": round(res["rate_end"] - res["rate_start"], 2),
+        "ROE 연도": f"{res['years'][0]}~{res['years'][-1]}",
+        "대상 수": len(res["candidates"]), "선별 수": len(res["picks"]),
+        "PBR 기준": round(res["pbr_limit"], 3), "ROE 기준(%)": round(res["roe_limit"], 2),
+        "전략(비용 후 %)": pct(res["strategy_net"]), "전략(비용 전 %)": pct(res["strategy_gross"]),
+        "후보 전체(비용 후 %)": pct(res["all_net"]), "KOSPI(%)": pct(res["kospi"]),
+        "예금(%)": pct(res["deposit"]),
+        "전략−KOSPI(%p)": pct(res["strategy_net"] - res["kospi"]),
+        "전략−후보(%p)": pct(res["strategy_net"] - res["all_net"]),
+        "전략(상폐=마지막가 %)": pct(res["strategy_net_last"]),
+        "후보 전체(상폐=마지막가 %)": pct(res["all_net_last"]),
+        "상장폐지(선별)": res["delisted_picks"], "상장폐지(후보)": res["delisted_all"],
+        "가격 없음(후보)": len(res["no_price"]), "기준일 이후 정정 제외": res["excluded"]["기준일 이후 정정"],
+    }
+
+
+def compound(values):
+    total = 1.0
+    for v in values:
+        total *= 1 + v
+    return total - 1
+
+
+def print_yearly(results):
+    print(f"\n연도별 결과 (매년 12월 첫 거래일에 사서 1년 보유, 동일 비중, 전략·후보는 비용 0.3%+0.3% 반영)")
+    print(f"{'기준일':<11}{'금리 시작→끝':>14}{'ROE연도':>11}{'선별':>5}{'전략':>9}{'후보전체':>9}"
+          f"{'KOSPI':>9}{'예금':>7}{'전략−KOSPI':>11}")
+    for res in results:
+        rate = f"{res['rate_start']:.2f}→{res['rate_end']:.2f}"
+        print(f"{dash(res['base_date']):<11}{rate:>14}{res['years'][0]}~{res['years'][-1] % 100:02d}"
+              f"{len(res['picks']):>6}{res['strategy_net'] * 100:>8.1f}%{res['all_net'] * 100:>8.1f}%"
+              f"{res['kospi'] * 100:>8.1f}%{res['deposit'] * 100:>6.2f}%"
+              f"{(res['strategy_net'] - res['kospi']) * 100:>9.1f}%p")
+    if len(results) > 1:
+        n = len(results)
+        series = {k: [r[k] for r in results] for k in ("strategy_net", "all_net", "kospi", "deposit")}
+        cum = {k: compound(v) for k, v in series.items()}
+        ann = {k: (1 + c) ** (1 / n) - 1 for k, c in cum.items()}
+        print(f"{'누적':<36}{cum['strategy_net'] * 100:>8.1f}%{cum['all_net'] * 100:>8.1f}%"
+              f"{cum['kospi'] * 100:>8.1f}%{cum['deposit'] * 100:>6.1f}%")
+        print(f"{'연평균(기하)':<34}{ann['strategy_net'] * 100:>8.1f}%{ann['all_net'] * 100:>8.1f}%"
+              f"{ann['kospi'] * 100:>8.1f}%{ann['deposit'] * 100:>6.2f}%")
+        wins = sum(s > k for s, k in zip(series["strategy_net"], series["kospi"]))
+        wins_all = sum(s > a for s, a in zip(series["strategy_net"], series["all_net"]))
+        print(f"\n전략이 KOSPI를 이긴 해 {wins}/{n}, 후보 전체를 이긴 해 {wins_all}/{n}")
+
+
+REQUEST_TIMEOUT = 30  # 초. 응답 없이 멈춘 연결(Wi-Fi 재연결 등)을 끊고 재시도로 넘어가게 한다
+
+
+def set_request_timeout(seconds):
+    """pykrx는 requests를 timeout 없이 불러서, 서버가 답을 안 하면 영원히 기다린다.
+    socket.setdefaulttimeout()은 requests가 timeout=None을 직접 넘기므로 듣지 않는다 →
+    requests.Session.request에서 timeout이 비어 있으면 채워 넣는다."""
+    original = requests.Session.request
+
+    def request(self, method, url, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = seconds
+        return original(self, method, url, **kwargs)
+
+    requests.Session.request = request
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--base", default=BASE_MONTH, help="기준 달 YYYYMM (그 달 첫 거래일이 기준일)")
+    parser.add_argument("--years", help="여러 해 반복: 예) 2016-2025 → 해마다 12월 첫 거래일")
     parser.add_argument("--limit", type=int, help="앞 N개 회사만 (시험용)")
     args = parser.parse_args()
     sys.stdout.reconfigure(line_buffering=True)
+    set_request_timeout(REQUEST_TIMEOUT)
 
     # collect.py와 같은 KRX 로그인 정보: 환경 변수 KRX_ID, KRX_PW (.env에 있으면 그것도 읽음)
     if not (os.getenv("KRX_ID") and os.getenv("KRX_PW")):
@@ -426,93 +694,29 @@ def main():
                  '  export KRX_ID="내아이디"\n  export KRX_PW="내비밀번호"\n'
                  "를 입력한 뒤 같은 터미널에서 실행하거나, .env에 두 줄을 넣어 주세요.")
 
-    # 1) 기준일·종료일
-    month_start = BASE_MONTH + "01"
-    base_date = trading_days(month_start, BASE_MONTH + "31")[0]
-    target = add_years(base_date, HOLD_YEARS)
-    today = ymd(datetime.date.today())
-    days = trading_days(base_date, min(target, today))
-    end_date = days[-1]
-    print(f"기준일(매수) {dash(base_date)} → 종료일(매도) {dash(end_date)}"
-          f"{'' if end_date == target else f' (목표 {dash(target)} 이전 마지막 거래일)'}")
+    if not args.years:
+        res = run_backtest(args.base, args.limit)
+        print_summary(res)
+        save_csv(PICKS_CSV, PICKS_HEADER, res["picks"])
+        save_csv(UNIVERSE_CSV, UNIVERSE_HEADER, res["universe"])
+        print(f"\n저장: {PICKS_CSV} ({len(res['picks'])}개 종목), "
+              f"{UNIVERSE_CSV} ({len(res['universe'])}개 회사, 제외 이유·후보 수익률 포함)")
+        return
 
-    # 2) 기준일 KOSPI 종목·시가총액
-    tickers = listed_tickers(base_date, "KOSPI")
-    caps = market_caps(base_date)
-    commons = common_stocks(tickers)
-    codes = sorted(commons)[: args.limit] if args.limit else sorted(commons)
-    print(f"기준일 KOSPI {len(tickers)}개 종목 → 우선주 제외 {len(commons)}개 회사"
-          f"{f' 중 앞 {len(codes)}개만' if args.limit else ''}")
-
-    # 3) 회사별 지표 (기준일 이전 공시만)
-    universe = []
-    for i, code in enumerate(codes, 1):
-        row = evaluate(code, commons[code], caps, base_date)
-        universe.append(row)
-        if i % 50 == 0 or i == len(codes):
-            print(f"  [{i}/{len(codes)}] {code} {row['회사명']}: {row['결과']} {row['이유']}")
-
-    # 4) 선별 (screen.py와 같은 규칙)
-    candidates = [r for r in universe if r["결과"] == "대상"]
-    low_pbr, pbr_limit = take_lowest(candidates, "PBR", PBR_RATIO)
-    picks, roe_limit = take_highest(low_pbr, "3년 평균 ROE(%)", ROE_RATIO)
-    picked = {r["종목코드"] for r in picks}
-    low = {r["종목코드"] for r in low_pbr}
-    for r in candidates:
-        r["결과"] = "선별" if r["종목코드"] in picked else "탈락"
-        r["이유"] = "" if r["종목코드"] in picked else ("ROE 기준 미달" if r["종목코드"] in low else "PBR 기준 초과")
-    save_csv(UNIVERSE_CSV, UNIVERSE_HEADER, universe)
-
-    excluded = [r for r in universe if r["결과"] == "제외"]
-    print(f"\n제외 {len(excluded)}개 (금융업 {sum(r['이유'] == '금융업' for r in excluded)}, "
-          f"TTM 적자 {sum(r['이유'] == 'TTM 적자' for r in excluded)}, "
-          f"기준일 이후 정정 {sum('기준일' in r['이유'] for r in excluded)}, "
-          f"그 밖의 계산 실패 {sum(r['이유'].startswith('계산 실패') and '기준일' not in r['이유'] for r in excluded)})"
-          f" → 대상 {len(candidates)}개 → PBR 하위 {PBR_RATIO:.0%} {len(low_pbr)}개 (PBR ≤ {pbr_limit:.2f})"
-          f" → ROE 상위 {ROE_RATIO:.0%} {len(picks)}개 (ROE ≥ {roe_limit:.1f}%)")
-
-    # 5) 수익률
-    still_listed = {}
-    for market in ("KOSPI", "KOSDAQ", "KONEX"):
-        still_listed.update(listed_tickers(end_date, market))
-    for rank, r in enumerate(picks, 1):
-        buy_day, buy, sell_day, sell, status, gross, net = stock_return(r["종목코드"], base_date, end_date,
-                                                                        still_listed)
-        r.update({"순위": rank, "매수일": dash(buy_day) if buy_day else "", "매수가": buy,
-                  "매도일": dash(sell_day) if sell_day else "", "매도가": sell if sell is not None else "",
-                  "상태": status, "gross": gross, "net": net,
-                  "수익률(비용 전 %)": pct(gross), "수익률(비용 후 %)": pct(net)})
-    save_csv(PICKS_CSV, PICKS_HEADER, picks)
-
-    index = kospi_closes(base_date, end_date)
-    kospi = price_on_or_before(index, end_date)[1] / price_on_or_before(index, base_date)[1] - 1
-    deposit, rates_used = deposit_return(base_date, end_date)
-
-    nets = [r["net"] for r in picks]
-    gross_mean = statistics.mean(r["gross"] for r in picks)
-    net_mean = statistics.mean(nets)
-    best = max(picks, key=lambda r: r["net"])
-    worst = min(picks, key=lambda r: r["net"])
-    delisted = [r for r in picks if r["상태"].startswith("상장폐지")]
-
-    print(f"\n요약 ({dash(base_date)} → {dash(end_date)}, 동일 비중 매수 후 보유)")
-    table = [
-        ("저PBR·고ROE 포트폴리오 (비용 후)", net_mean),
-        ("저PBR·고ROE 포트폴리오 (비용 전)", gross_mean),
-        ("KOSPI 지수", kospi),
-        ("예금 (기준금리, 단리·세전)", deposit),
-    ]
-    for name, value in table:
-        print(f"  {name:<28} {value * 100:>8.2f}%")
-    print(f"  {'초과수익 vs KOSPI':<28} {(net_mean - kospi) * 100:>8.2f}%p")
-    print(f"  {'초과수익 vs 예금':<28} {(net_mean - deposit) * 100:>8.2f}%p")
-    print(f"\n  종목 {len(picks)}개: 상승 {sum(n > 0 for n in nets)}개, 하락 {sum(n <= 0 for n in nets)}개, "
-          f"상장폐지 {len(delisted)}개, KOSPI 이긴 종목 {sum(n > kospi for n in nets)}개")
-    print(f"  중앙값 {statistics.median(nets) * 100:.2f}%, "
-          f"최고 {best['회사명']} {best['net'] * 100:.2f}%, 최저 {worst['회사명']} {worst['net'] * 100:.2f}%")
-    print(f"  비용: 매수 {BUY_COST:.1%} + 매도 {SELL_COST:.1%}, 예금 금리: "
-          + ", ".join(f"{m} {v}%" for m, v in rates_used if m in (rates_used[0][0], rates_used[-1][0])))
-    print(f"\n저장: {PICKS_CSV} ({len(picks)}개 종목), {UNIVERSE_CSV} ({len(universe)}개 회사, 제외 이유 포함)")
+    first, last = (int(y) for y in args.years.split("-"))
+    results = []
+    try:
+        for year in range(first, last + 1):
+            res = run_backtest(f"{year}12", args.limit)
+            print_summary(res)
+            results.append(res)
+    finally:  # DART 한도 등으로 중간에 멈춰도 끝난 해까지는 저장 (다시 실행하면 캐시로 이어감)
+        if results:
+            save_csv(YEARLY_CSV, YEARLY_HEADER, [yearly_row(r) for r in results])
+            save_csv(PICKS_ALL_CSV, PICKS_HEADER, [p for r in results for p in r["picks"]])
+            save_csv(UNIVERSE_ALL_CSV, UNIVERSE_HEADER, [u for r in results for u in r["universe"]])
+            print_yearly(results)
+            print(f"\n저장: {YEARLY_CSV}, {PICKS_ALL_CSV}, {UNIVERSE_ALL_CSV} ({len(results)}개 연도)")
 
 
 if __name__ == "__main__":
