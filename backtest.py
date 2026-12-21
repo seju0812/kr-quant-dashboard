@@ -4,6 +4,7 @@
   .venv/bin/python backtest.py --base 202212      # 다른 달
   .venv/bin/python backtest.py --years 2016-2025  # 해마다 12월 첫 거래일 기준으로 반복
   .venv/bin/python backtest.py --limit 20         # 앞 20개 회사로만 시험
+  .venv/bin/python backtest.py --years 2016-2025 --weight cap  # 시가총액 가중 (결과는 *_cap.csv)
 
 기준일 = 그 달의 첫 거래일. 그날 장 마감 때 알 수 있던 정보만 쓴다.
   - 종목 목록·시가총액: 기준일의 KOSPI 상장 종목과 종가 기준 시가총액 (KRX)
@@ -18,6 +19,8 @@
   - 금융업: DART 업종 코드 64~66 (649 지주회사는 위 재무상태표의 유동자산 구분으로 판단)
 
 선별된 종목을 기준일 종가에 같은 금액씩 사서 HOLD_YEARS년 뒤(또는 최신 거래일) 종가에 판다.
+  - --weight cap: 같은 금액 대신 기준일 보통주 시가총액에 비례해서 산다 (전략·후보 전체 모두).
+                  기준일 이후 시가총액은 쓰지 않는다 (미래 정보 차단). 가격 없는 종목은 빼고 나머지로 비중을 다시 나눈다
   - 매수·매도 때 각각 BUY_COST, SELL_COST를 뗀다
   - 그 사이 상장폐지된 종목은 −100%
   - 비교: 후보(선별 전 대상) 전체 동일 비중, KOSPI 지수, macro.csv 기준금리로 굴린 예금(단리, 세전)
@@ -72,10 +75,12 @@ UNIVERSE_CSV = "backtest_universe.csv"
 YEARLY_CSV = "backtest_yearly.csv"
 PICKS_ALL_CSV = "backtest_picks_all.csv"
 UNIVERSE_ALL_CSV = "backtest_universe_all.csv"
+WEIGHTS = {"equal": "동일 비중", "cap": "시가총액 가중"}
 
 PICKS_HEADER = ["기준일", "순위", "종목코드", "회사명", "업종코드", "PBR", "3년 평균 ROE(%)", "TTM 순이익(억원)",
                 "시가총액(억원)", "매수일", "매수가", "매도일", "매도가", "상태",
                 "수익률(비용 전 %)", "수익률(비용 후 %)", "사용 공시 최신 접수일"]
+PICKS_CAP_HEADER = PICKS_HEADER + ["보통주 시가총액(억원)", "시총 비중(%)"]
 UNIVERSE_HEADER = ["기준일", "종목코드", "회사명", "업종코드", "시가총액(억원)", "지배주주지분(억원)", "자기자본 출처",
                    "PBR", "TTM 순이익(억원)", "TTM 출처", "3년 평균 ROE(%)", "ROE 연도", "사용 공시 최신 접수일",
                    "결과", "이유", "상태", "수익률(비용 후 %)"]
@@ -366,6 +371,8 @@ def evaluate(code, info, caps, base_date, years):
             raise DartError("기준일 시가총액 없음")
         market_cap = caps[code][1] + sum(caps[p][1] for p in info["preferred"] if p in caps)
         row["시가총액(억원)"] = eok(market_cap)
+        row["common_cap"] = caps[code][1]  # 시가총액 가중 때 비중: 실제로 사는 보통주의 기준일 시가총액
+        row["보통주 시가총액(억원)"] = eok(caps[code][1])
 
         # 은행·보험·증권(649 지주 제외)은 재무제표 없이 업종 코드만으로 금융업 판단
         # (예전 해에는 DART에 금융회사 전체 재무제표가 없는 경우가 많다)
@@ -478,12 +485,20 @@ def pct(x):
     return "" if x is None else round(x * 100, 2)
 
 
+def portfolio(rows, value, weight):
+    """rows의 포트폴리오 수익률. weight: equal = 단순 평균, cap = 기준일 보통주 시가총액 가중 평균."""
+    if weight == "equal":
+        return statistics.mean(value(r) for r in rows)
+    total = sum(r["common_cap"] for r in rows)
+    return sum(r["common_cap"] / total * value(r) for r in rows)
+
+
 # ---------------------------------------------------------------
 # 한 기준일 백테스트
 # ---------------------------------------------------------------
 
-def run_backtest(base_month, limit=None):
-    """base_month 첫 거래일 기준 백테스트. 결과 dict."""
+def run_backtest(base_month, limit=None, weight="equal"):
+    """base_month 첫 거래일 기준 백테스트. 결과 dict. weight: equal(동일 비중) / cap(시가총액 가중)."""
     started = time.time()
     base_date = trading_days(base_month + "01", base_month + "31")[0]
     target = add_years(base_date, HOLD_YEARS)
@@ -538,6 +553,9 @@ def run_backtest(base_month, limit=None):
     picks.sort(key=lambda r: r["3년 평균 ROE(%)"], reverse=True)
     for rank, r in enumerate(picks, 1):
         r["순위"] = rank
+    picks_cap = sum(r["common_cap"] for r in picks_priced)
+    for r in picks:
+        r["시총 비중(%)"] = round(r["common_cap"] / picks_cap * 100, 2) if "net" in r else ""
 
     index = kospi_closes(base_date, end_date)
     kospi = price_on_or_before(index, end_date)[1] / price_on_or_before(index, base_date)[1] - 1
@@ -548,11 +566,12 @@ def run_backtest(base_month, limit=None):
         "base_date": base_date, "end_date": end_date, "years": years,
         "universe": universe, "candidates": candidates, "low_pbr": low_pbr, "picks": picks,
         "pbr_limit": pbr_limit, "roe_limit": roe_limit,
-        "strategy_net": statistics.mean(r["net"] for r in picks_priced),
-        "strategy_gross": statistics.mean(r["gross"] for r in picks_priced),
-        "all_net": statistics.mean(r["net"] for r in priced),
-        "strategy_net_last": statistics.mean(r.get("net_last", r["net"]) for r in picks_priced),
-        "all_net_last": statistics.mean(r.get("net_last", r["net"]) for r in priced),
+        "weight": weight,
+        "strategy_net": portfolio(picks_priced, lambda r: r["net"], weight),
+        "strategy_gross": portfolio(picks_priced, lambda r: r["gross"], weight),
+        "all_net": portfolio(priced, lambda r: r["net"], weight),
+        "strategy_net_last": portfolio(picks_priced, lambda r: r.get("net_last", r["net"]), weight),
+        "all_net_last": portfolio(priced, lambda r: r.get("net_last", r["net"]), weight),
         "kospi": kospi, "deposit": deposit, "rate_start": rate_start, "rate_end": rate_end,
         "excluded": {
             "금융업": sum(r["이유"] == "금융업" for r in excluded),
@@ -584,11 +603,11 @@ def print_summary(res):
           f" (PBR ≤ {res['pbr_limit']:.2f}) → ROE 상위 {ROE_RATIO:.0%} {len(res['picks'])}개"
           f" (ROE ≥ {res['roe_limit']:.1f}%)")
 
-    print(f"\n요약 ({dash(res['base_date'])} → {dash(res['end_date'])}, 동일 비중 매수 후 보유)")
+    print(f"\n요약 ({dash(res['base_date'])} → {dash(res['end_date'])}, {WEIGHTS[res['weight']]} 매수 후 보유)")
     table = [
         (f"저PBR·고ROE {len(res['picks'])}개 (비용 후)", res["strategy_net"]),
         (f"저PBR·고ROE {len(res['picks'])}개 (비용 전)", res["strategy_gross"]),
-        (f"후보 {len(res['candidates'])}개 전체 동일비중 (비용 후)", res["all_net"]),
+        (f"후보 {len(res['candidates'])}개 전체 {WEIGHTS[res['weight']]} (비용 후)", res["all_net"]),
         ("KOSPI 지수", res["kospi"]),
         ("예금 (기준금리, 단리·세전)", res["deposit"]),
     ]
@@ -639,7 +658,8 @@ def compound(values):
 
 
 def print_yearly(results):
-    print(f"\n연도별 결과 (매년 12월 첫 거래일에 사서 1년 보유, 동일 비중, 전략·후보는 비용 0.3%+0.3% 반영)")
+    print(f"\n연도별 결과 (매년 12월 첫 거래일에 사서 1년 보유, {WEIGHTS[results[0]['weight']]}, "
+          f"전략·후보는 비용 0.3%+0.3% 반영)")
     print(f"{'기준일':<11}{'금리 시작→끝':>14}{'ROE연도':>11}{'선별':>5}{'전략':>9}{'후보전체':>9}"
           f"{'KOSPI':>9}{'예금':>7}{'전략−KOSPI':>11}")
     for res in results:
@@ -679,12 +699,24 @@ def set_request_timeout(seconds):
     requests.Session.request = request
 
 
+def output_name(path, weight):
+    """시가총액 가중 결과는 동일 비중 파일을 덮어쓰지 않게 이름 끝에 _cap을 붙인다."""
+    root, ext = os.path.splitext(path)
+    return path if weight == "equal" else f"{root}_{weight}{ext}"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default=BASE_MONTH, help="기준 달 YYYYMM (그 달 첫 거래일이 기준일)")
     parser.add_argument("--years", help="여러 해 반복: 예) 2016-2025 → 해마다 12월 첫 거래일")
     parser.add_argument("--limit", type=int, help="앞 N개 회사만 (시험용)")
+    parser.add_argument("--weight", choices=WEIGHTS, default="equal",
+                        help="equal = 동일 비중(기본), cap = 기준일 시가총액 가중 (결과는 *_cap.csv)")
     args = parser.parse_args()
+    picks_csv, universe_csv = output_name(PICKS_CSV, args.weight), output_name(UNIVERSE_CSV, args.weight)
+    yearly_csv, picks_all_csv = output_name(YEARLY_CSV, args.weight), output_name(PICKS_ALL_CSV, args.weight)
+    universe_all_csv = output_name(UNIVERSE_ALL_CSV, args.weight)
+    picks_header = PICKS_HEADER if args.weight == "equal" else PICKS_CAP_HEADER
     sys.stdout.reconfigure(line_buffering=True)
     set_request_timeout(REQUEST_TIMEOUT)
 
@@ -695,28 +727,28 @@ def main():
                  "를 입력한 뒤 같은 터미널에서 실행하거나, .env에 두 줄을 넣어 주세요.")
 
     if not args.years:
-        res = run_backtest(args.base, args.limit)
+        res = run_backtest(args.base, args.limit, args.weight)
         print_summary(res)
-        save_csv(PICKS_CSV, PICKS_HEADER, res["picks"])
-        save_csv(UNIVERSE_CSV, UNIVERSE_HEADER, res["universe"])
-        print(f"\n저장: {PICKS_CSV} ({len(res['picks'])}개 종목), "
-              f"{UNIVERSE_CSV} ({len(res['universe'])}개 회사, 제외 이유·후보 수익률 포함)")
+        save_csv(picks_csv, picks_header, res["picks"])
+        save_csv(universe_csv, UNIVERSE_HEADER, res["universe"])
+        print(f"\n저장: {picks_csv} ({len(res['picks'])}개 종목), "
+              f"{universe_csv} ({len(res['universe'])}개 회사, 제외 이유·후보 수익률 포함)")
         return
 
     first, last = (int(y) for y in args.years.split("-"))
     results = []
     try:
         for year in range(first, last + 1):
-            res = run_backtest(f"{year}12", args.limit)
+            res = run_backtest(f"{year}12", args.limit, args.weight)
             print_summary(res)
             results.append(res)
     finally:  # DART 한도 등으로 중간에 멈춰도 끝난 해까지는 저장 (다시 실행하면 캐시로 이어감)
         if results:
-            save_csv(YEARLY_CSV, YEARLY_HEADER, [yearly_row(r) for r in results])
-            save_csv(PICKS_ALL_CSV, PICKS_HEADER, [p for r in results for p in r["picks"]])
-            save_csv(UNIVERSE_ALL_CSV, UNIVERSE_HEADER, [u for r in results for u in r["universe"]])
+            save_csv(yearly_csv, YEARLY_HEADER, [yearly_row(r) for r in results])
+            save_csv(picks_all_csv, picks_header, [p for r in results for p in r["picks"]])
+            save_csv(universe_all_csv, UNIVERSE_HEADER, [u for r in results for u in r["universe"]])
             print_yearly(results)
-            print(f"\n저장: {YEARLY_CSV}, {PICKS_ALL_CSV}, {UNIVERSE_ALL_CSV} ({len(results)}개 연도)")
+            print(f"\n저장: {yearly_csv}, {picks_all_csv}, {universe_all_csv} ({len(results)}개 연도)")
 
 
 if __name__ == "__main__":
