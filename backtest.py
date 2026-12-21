@@ -5,6 +5,7 @@
   .venv/bin/python backtest.py --years 2016-2025  # 해마다 12월 첫 거래일 기준으로 반복
   .venv/bin/python backtest.py --limit 20         # 앞 20개 회사로만 시험
   .venv/bin/python backtest.py --years 2016-2025 --weight cap  # 시가총액 가중 (결과는 *_cap.csv)
+  .venv/bin/python backtest.py --years 2016-2025 --max-debt 200  # 부채비율 200% 초과 제외 (*_debt200.csv)
 
 기준일 = 그 달의 첫 거래일. 그날 장 마감 때 알 수 있던 정보만 쓴다.
   - 종목 목록·시가총액: 기준일의 KOSPI 상장 종목과 종가 기준 시가총액 (KRX)
@@ -17,6 +18,9 @@
   - 적자 제외: 기준일 전에 공시된 가장 최근 분기 기준 TTM 지배주주 순이익 ≤ 0
                (작년 같은 분기 보고서가 없으면 더 이전 보고서 → 마지막엔 직전 사업보고서 연간 순이익)
   - 금융업: DART 업종 코드 64~66 (649 지주회사는 위 재무상태표의 유동자산 구분으로 판단)
+  - --max-debt N: 부채비율(부채총계 ÷ 자본총계 × 100, 비지배지분 포함 자본총계)이 N%를 넘는 회사를
+                  PBR·ROE 선별 전에 후보에서 뺀다. PBR에 쓴 것과 같은 '기준일 전에 공시된 가장 최근
+                  재무상태표'를 쓴다. 부채 값을 못 구한 회사는 빼지 않고 개수만 센다
 
 선별된 종목을 기준일 종가에 같은 금액씩 사서 HOLD_YEARS년 뒤(또는 최신 거래일) 종가에 판다.
   - --weight cap: 같은 금액 대신 기준일 보통주 시가총액에 비례해서 산다 (전략·후보 전체 모두).
@@ -81,6 +85,7 @@ PICKS_HEADER = ["기준일", "순위", "종목코드", "회사명", "업종코�
                 "시가총액(억원)", "매수일", "매수가", "매도일", "매도가", "상태",
                 "수익률(비용 전 %)", "수익률(비용 후 %)", "사용 공시 최신 접수일"]
 PICKS_CAP_HEADER = PICKS_HEADER + ["보통주 시가총액(억원)", "시총 비중(%)"]
+DEBT_COLUMNS = ["부채비율(%)", "부채 출처"]  # --max-debt 때만 결과 파일에 붙인다
 UNIVERSE_HEADER = ["기준일", "종목코드", "회사명", "업종코드", "시가총액(억원)", "지배주주지분(억원)", "자기자본 출처",
                    "PBR", "TTM 순이익(억원)", "TTM 출처", "3년 평균 ROE(%)", "ROE 연도", "사용 공시 최신 접수일",
                    "결과", "이유", "상태", "수익률(비용 후 %)"]
@@ -90,6 +95,7 @@ YEARLY_HEADER = ["기준일", "종료일", "기준금리 시작(%)", "기준금�
                  "전략−KOSPI(%p)", "전략−후보(%p)", "전략(상폐=마지막가 %)", "후보 전체(상폐=마지막가 %)",
                  "상장폐지(선별)", "상장폐지(후보)", "가격 없음(후보)",
                  "기준일 이후 정정 제외"]
+YEARLY_DEBT_COLUMNS = ["부채비율 기준(%)", "부채비율 초과 제외", "부채 데이터 없음(후보)"]
 
 # 분기 보고서의 손익 누적 칸: 3분기·반기는 thstrm_add_amount(누적), 1분기는 thstrm_amount(3개월 = 누적)
 CUM_FIELD = {"11014": "thstrm_add_amount", "11012": "thstrm_add_amount", "11013": "thstrm_amount"}
@@ -277,8 +283,29 @@ def pit_equity(corp_code, base_date, used):
         used.append(filed_date(corp_code, year, reprt_code))
         rows, _ = ttm.load_report(corp_code, year, reprt_code)
         current = any(r["sj_div"] == "BS" and r["account_id"] == "ifrs-full_CurrentAssets" for r in rows)
-        return item["amount"], label(year, reprt_code), current
+        return item["amount"], label(year, reprt_code), current, (year, reprt_code)
     raise DartError("기준일 이전에 공시된 재무제표가 없음")
+
+
+def debt_ratio(corp_code, year, reprt_code):
+    """그 보고서 재무상태표의 부채비율(%) = 부채총계 ÷ 자본총계 × 100. 자본총계 ≤ 0(완전 자본잠식)이면 inf.
+
+    pit_equity가 고른 보고서(기준일 전에 공시된 가장 최근 것)를 그대로 쓰므로 미래 정보가 섞이지 않는다.
+    자본총계는 비지배지분을 포함한 전체. 표준 계정코드가 없으면 이름으로 찾는다.
+    """
+    rows, _ = ttm.load_report(corp_code, year, reprt_code)
+
+    def total(account_id, name):
+        row = ttm.find_row(rows, ttm.BALANCE_SHEET, lambda r: r["account_id"] == account_id)
+        row = row or ttm.find_row(rows, ttm.BALANCE_SHEET, lambda r: r["account_nm"].replace(" ", "") == name)
+        value = ttm.amount_of(row, "thstrm_amount") if row else None
+        if value is None:
+            raise DartError(f"{label(year, reprt_code)}에서 {name}를 찾지 못함")
+        return value
+
+    liabilities = total("ifrs-full_Liabilities", "부채총계")
+    equity = total("ifrs-full_Equity", "자본총계")
+    return (liabilities / equity * 100 if equity > 0 else float("inf")), label(year, reprt_code)
 
 
 def pit_ttm(corp_code, base_date, used):
@@ -382,8 +409,17 @@ def evaluate(code, info, caps, base_date, years):
             row.update({"결과": "제외", "이유": "금융업"})
             return row
 
-        equity, equity_source, current_assets = pit_equity(corp_code, base_date, used)
+        equity, equity_source, current_assets, report = pit_equity(corp_code, base_date, used)
         row.update({"지배주주지분(억원)": eok(equity), "자기자본 출처": equity_source})
+        try:  # --max-debt용. 못 구해도 이 회사를 빼지는 않는다
+            ratio, row["부채 출처"] = debt_ratio(corp_code, *report)
+            row["debt_ratio"] = ratio
+            row["부채비율(%)"] = "자본잠식" if ratio == float("inf") else round(ratio, 1)
+        except DartLimitError:
+            raise
+        except (DartError, KeyError) as e:
+            row["debt_ratio"] = None
+            row["부채 출처"] = f"없음: {e}"
         financial, induty = is_financial(corp_code, current_assets)
         if financial:
             row.update({"결과": "제외", "이유": "금융업"})
@@ -497,8 +533,9 @@ def portfolio(rows, value, weight):
 # 한 기준일 백테스트
 # ---------------------------------------------------------------
 
-def run_backtest(base_month, limit=None, weight="equal"):
-    """base_month 첫 거래일 기준 백테스트. 결과 dict. weight: equal(동일 비중) / cap(시가총액 가중)."""
+def run_backtest(base_month, limit=None, weight="equal", max_debt=None):
+    """base_month 첫 거래일 기준 백테스트. 결과 dict. weight: equal(동일 비중) / cap(시가총액 가중).
+    max_debt: 부채비율(%)이 이 값을 넘는 회사는 PBR·ROE 선별 전에 후보에서 뺀다 (None이면 안 뺌)."""
     started = time.time()
     base_date = trading_days(base_month + "01", base_month + "31")[0]
     target = add_years(base_date, HOLD_YEARS)
@@ -523,7 +560,18 @@ def run_backtest(base_month, limit=None, weight="equal"):
         if i % 100 == 0 or i == len(codes):
             print(f"  재무 [{i}/{len(codes)}] {time.time() - started:.0f}초")
 
-    # 3) 선별 (screen.py와 같은 규칙)
+    # 3) 부채비율 필터 (다른 제외 조건을 다 통과한 회사에만): 기준 초과는 빼고, 값이 없으면 남겨 두고 센다
+    debt_missing = []
+    if max_debt is not None:
+        for r in universe:
+            if r["결과"] != "대상":
+                continue
+            if r["debt_ratio"] is None:
+                debt_missing.append(r)
+            elif r["debt_ratio"] > max_debt:
+                r.update({"결과": "제외", "이유": f"부채비율 초과 ({r['부채비율(%)']}% > {max_debt:g}%)"})
+
+    # 4) 선별 (screen.py와 같은 규칙)
     candidates = [r for r in universe if r["결과"] == "대상"]
     if not candidates:
         raise KrxError("대상 회사가 없습니다.")
@@ -535,7 +583,7 @@ def run_backtest(base_month, limit=None, weight="equal"):
         r["결과"] = "선별" if r["종목코드"] in picked else "탈락"
         r["이유"] = "" if r["종목코드"] in picked else ("ROE 기준 미달" if r["종목코드"] in low else "PBR 기준 초과")
 
-    # 4) 수익률: 후보 전체를 계산하고, 선별 종목은 그 안에서 꺼낸다
+    # 5) 수익률: 후보 전체를 계산하고, 선별 종목은 그 안에서 꺼낸다
     still_listed = {}
     for market in ("KOSPI", "KOSDAQ", "KONEX"):
         still_listed.update(listed_tickers(end_date, market))
@@ -566,7 +614,7 @@ def run_backtest(base_month, limit=None, weight="equal"):
         "base_date": base_date, "end_date": end_date, "years": years,
         "universe": universe, "candidates": candidates, "low_pbr": low_pbr, "picks": picks,
         "pbr_limit": pbr_limit, "roe_limit": roe_limit,
-        "weight": weight,
+        "weight": weight, "max_debt": max_debt, "debt_missing": debt_missing,
         "strategy_net": portfolio(picks_priced, lambda r: r["net"], weight),
         "strategy_gross": portfolio(picks_priced, lambda r: r["gross"], weight),
         "all_net": portfolio(priced, lambda r: r["net"], weight),
@@ -578,6 +626,8 @@ def run_backtest(base_month, limit=None, weight="equal"):
             "TTM 적자": sum(r["이유"] == "TTM 적자" for r in excluded),
             "기준일 이후 정정": sum("≥ 기준일" in r["이유"] for r in excluded),
             "계산 실패": sum(r["이유"].startswith("계산 실패") and "≥ 기준일" not in r["이유"] for r in excluded),
+            **({"부채비율 초과": sum(r["이유"].startswith("부채비율 초과") for r in excluded)}
+               if max_debt is not None else {}),
         },
         "no_price": no_price,
         "delisted_picks": sum(r.get("상태", "").startswith("상장폐지") for r in picks),
@@ -602,6 +652,11 @@ def print_summary(res):
           f" → 대상 {len(res['candidates'])}개 → PBR 하위 {PBR_RATIO:.0%} {len(res['low_pbr'])}개"
           f" (PBR ≤ {res['pbr_limit']:.2f}) → ROE 상위 {ROE_RATIO:.0%} {len(res['picks'])}개"
           f" (ROE ≥ {res['roe_limit']:.1f}%)")
+
+    if res["max_debt"] is not None:
+        print(f"부채비율 > {res['max_debt']:g}% 제외 {res['excluded']['부채비율 초과']}개, "
+              f"부채 데이터 없음(제외 안 함) {len(res['debt_missing'])}개"
+              + (": " + ", ".join(r["회사명"] for r in res["debt_missing"]) if res["debt_missing"] else ""))
 
     print(f"\n요약 ({dash(res['base_date'])} → {dash(res['end_date'])}, {WEIGHTS[res['weight']]} 매수 후 보유)")
     table = [
@@ -647,6 +702,8 @@ def yearly_row(res):
         "후보 전체(상폐=마지막가 %)": pct(res["all_net_last"]),
         "상장폐지(선별)": res["delisted_picks"], "상장폐지(후보)": res["delisted_all"],
         "가격 없음(후보)": len(res["no_price"]), "기준일 이후 정정 제외": res["excluded"]["기준일 이후 정정"],
+        **({"부채비율 기준(%)": res["max_debt"], "부채비율 초과 제외": res["excluded"]["부채비율 초과"],
+            "부채 데이터 없음(후보)": len(res["debt_missing"])} if res["max_debt"] is not None else {}),
     }
 
 
@@ -699,10 +756,11 @@ def set_request_timeout(seconds):
     requests.Session.request = request
 
 
-def output_name(path, weight):
-    """시가총액 가중 결과는 동일 비중 파일을 덮어쓰지 않게 이름 끝에 _cap을 붙인다."""
+def output_name(path, weight, max_debt=None):
+    """기본(동일 비중, 부채 필터 없음) 파일을 덮어쓰지 않게 옵션별로 이름 끝에 _cap, _debt200 등을 붙인다."""
     root, ext = os.path.splitext(path)
-    return path if weight == "equal" else f"{root}_{weight}{ext}"
+    suffix = ("" if weight == "equal" else f"_{weight}") + ("" if max_debt is None else f"_debt{max_debt:g}")
+    return f"{root}{suffix}{ext}"
 
 
 def main():
@@ -712,11 +770,18 @@ def main():
     parser.add_argument("--limit", type=int, help="앞 N개 회사만 (시험용)")
     parser.add_argument("--weight", choices=WEIGHTS, default="equal",
                         help="equal = 동일 비중(기본), cap = 기준일 시가총액 가중 (결과는 *_cap.csv)")
+    parser.add_argument("--max-debt", type=float, metavar="N",
+                        help="부채비율이 N%%를 넘는 회사는 선별 전에 제외 (예: 200 → 결과는 *_debt200.csv)")
     args = parser.parse_args()
-    picks_csv, universe_csv = output_name(PICKS_CSV, args.weight), output_name(UNIVERSE_CSV, args.weight)
-    yearly_csv, picks_all_csv = output_name(YEARLY_CSV, args.weight), output_name(PICKS_ALL_CSV, args.weight)
-    universe_all_csv = output_name(UNIVERSE_ALL_CSV, args.weight)
+    name = lambda path: output_name(path, args.weight, args.max_debt)  # noqa: E731
+    picks_csv, universe_csv, yearly_csv = name(PICKS_CSV), name(UNIVERSE_CSV), name(YEARLY_CSV)
+    picks_all_csv, universe_all_csv = name(PICKS_ALL_CSV), name(UNIVERSE_ALL_CSV)
     picks_header = PICKS_HEADER if args.weight == "equal" else PICKS_CAP_HEADER
+    universe_header, yearly_header = UNIVERSE_HEADER, YEARLY_HEADER
+    if args.max_debt is not None:
+        picks_header = picks_header + DEBT_COLUMNS
+        universe_header = UNIVERSE_HEADER + DEBT_COLUMNS
+        yearly_header = YEARLY_HEADER + YEARLY_DEBT_COLUMNS
     sys.stdout.reconfigure(line_buffering=True)
     set_request_timeout(REQUEST_TIMEOUT)
 
@@ -727,10 +792,10 @@ def main():
                  "를 입력한 뒤 같은 터미널에서 실행하거나, .env에 두 줄을 넣어 주세요.")
 
     if not args.years:
-        res = run_backtest(args.base, args.limit, args.weight)
+        res = run_backtest(args.base, args.limit, args.weight, args.max_debt)
         print_summary(res)
         save_csv(picks_csv, picks_header, res["picks"])
-        save_csv(universe_csv, UNIVERSE_HEADER, res["universe"])
+        save_csv(universe_csv, universe_header, res["universe"])
         print(f"\n저장: {picks_csv} ({len(res['picks'])}개 종목), "
               f"{universe_csv} ({len(res['universe'])}개 회사, 제외 이유·후보 수익률 포함)")
         return
@@ -739,14 +804,14 @@ def main():
     results = []
     try:
         for year in range(first, last + 1):
-            res = run_backtest(f"{year}12", args.limit, args.weight)
+            res = run_backtest(f"{year}12", args.limit, args.weight, args.max_debt)
             print_summary(res)
             results.append(res)
     finally:  # DART 한도 등으로 중간에 멈춰도 끝난 해까지는 저장 (다시 실행하면 캐시로 이어감)
         if results:
-            save_csv(yearly_csv, YEARLY_HEADER, [yearly_row(r) for r in results])
+            save_csv(yearly_csv, yearly_header, [yearly_row(r) for r in results])
             save_csv(picks_all_csv, picks_header, [p for r in results for p in r["picks"]])
-            save_csv(universe_all_csv, UNIVERSE_HEADER, [u for r in results for u in r["universe"]])
+            save_csv(universe_all_csv, universe_header, [u for r in results for u in r["universe"]])
             print_yearly(results)
             print(f"\n저장: {yearly_csv}, {picks_all_csv}, {universe_all_csv} ({len(results)}개 연도)")
 
