@@ -18,7 +18,13 @@
 --all: 코스피+코스닥 합본(monthly_clean_all.csv, 시가총액은 두 시장 monthly_prices*.csv)으로 같은 설정 한 번.
   표준화·그달 평균·표준편차·시총 10분위는 두 시장을 합친 그달 종목들로 계산. 비교 대상은 저장된 코스피 DM 예측.
   예측은 replicate_dm_predictions_all.csv.
+--all --test: TEST_PLAN.md의 테스트 (한 번만). 같은 설정·같은 나누기로 예측 연도 2021~2026 (월말 2020-12 ~ 2026-10).
+  바뀌는 것은 예측 연도와 '월말 2020-12 이후 버림'뿐. 예측은 test_dm_predictions_all.csv (이미 있으면 멈춤).
+  평가는 robustness_dm.py --all --test.
 """
+import os
+import sys
+
 import numpy as np
 import pandas as pd
 import xgboost as xgb
@@ -30,6 +36,8 @@ from walkforward import YEARS, decile_table, monthly_spearman, t_value, top_port
 PRICES_CSV = "monthly_prices.csv"
 OUT_CSV = "replicate_dm_predictions.csv"
 OUT_ALL_CSV = "replicate_dm_predictions_all.csv"
+TEST_OUT_CSV = "test_dm_predictions_all.csv"
+TEST_YEARS = range(2021, 2027)
 PRICES_KOSDAQ_CSV = "monthly_prices_kosdaq.csv"
 HORIZONS = [1, 3, 6, 9, 12]
 MOM = [f"MOM{h}" for h in HORIZONS]
@@ -56,10 +64,10 @@ def monthly_class_mean(train):
     return train.groupby(["월말", "next_decile"])["next_ret"].mean().groupby("next_decile").mean().reindex(range(1, 11)).to_numpy()
 
 
-def walk(df, inputs, params, class_ret_fn):
+def walk(df, inputs, params, class_ret_fn, years=YEARS):
     """연도마다 학습·조기 종료·예측. (예측 DataFrame, 연도별 중요도 dict, 연도별 정보)."""
     preds, imps, info = [], {}, []
-    for y in YEARS:
+    for y in years:
         train, stop, pred, cuts = windows(df, y)
         dtrain = xgb.DMatrix(train[inputs], label=train["next_decile"] - 1)
         dstop = xgb.DMatrix(stop[inputs], label=stop["next_decile"] - 1)
@@ -93,12 +101,17 @@ def report_row(p):
 
 
 def main():
-    import sys
     all_mode = "--all" in sys.argv   # 코스피+코스닥 합본: monthly_clean_all.csv → replicate_dm_predictions_all.csv
+    test_mode = "--test" in sys.argv
+    assert not test_mode or all_mode, "--test는 --all과 함께만 (TEST_PLAN.md)"
     clean_csv, out_csv = ("monthly_clean_all.csv", OUT_ALL_CSV) if all_mode else (CLEAN_CSV, OUT_CSV)
+    if test_mode:
+        out_csv = TEST_OUT_CSV
+        assert not os.path.exists(out_csv), f"{out_csv}가 이미 있음: 테스트는 한 번만 (TEST_PLAN.md 5절)"
     df = pd.read_csv(clean_csv, dtype={"종목코드": str}, encoding="utf-8-sig")
     n_test = int((df["월말"] >= TEST_START).sum())
-    df = df[df["월말"] < TEST_START].copy()
+    if not test_mode:
+        df = df[df["월말"] < TEST_START].copy()
     caps = pd.concat([pd.read_csv(f, dtype={"종목코드": str}, encoding="utf-8-sig", usecols=["월말", "종목코드", "시가총액"])
                       for f in ([PRICES_CSV, PRICES_KOSDAQ_CSV] if all_mode else [PRICES_CSV])], ignore_index=True)
     df = df.merge(caps, on=["월말", "종목코드"], how="left", validate="one_to_one")
@@ -106,16 +119,25 @@ def main():
     df = add_inputs(df)
     assert df[DM_INPUTS].notna().all().all()
     assert not any(c.startswith(("next_", "flag_", "exit_")) for c in DM_INPUTS)
-    print(f"테스트(월말 {TEST_START[:7]} 이후) {n_test:,}행 버림. DM 설정: {DM_PARAMS}, 최대 {MAX_ROUNDS}, 조기 종료 {EARLY_STOP}")
+    if test_mode:
+        print(f"테스트 실행: 월말 {TEST_START[:7]} 이후 {n_test:,}행 포함, 예측 연도 {TEST_YEARS[0]}~{TEST_YEARS[-1]}. "
+              f"DM 설정: {DM_PARAMS}, 최대 {MAX_ROUNDS}, 조기 종료 {EARLY_STOP}")
+    else:
+        print(f"테스트(월말 {TEST_START[:7]} 이후) {n_test:,}행 버림. DM 설정: {DM_PARAMS}, 최대 {MAX_ROUNDS}, 조기 종료 {EARLY_STOP}")
 
-    dm, dm_imp, dm_info = walk(df, DM_INPUTS, DM_PARAMS, monthly_class_mean)
+    dm, dm_imp, dm_info = walk(df, DM_INPUTS, DM_PARAMS, monthly_class_mean, TEST_YEARS if test_mode else YEARS)
+    if test_mode:
+        assert dm["월말"].min() >= TEST_START
     dm.to_csv(out_csv, index=False, encoding="utf-8-sig")
     print(f"입력 {clean_csv} → 예측 {out_csv}")
     print("\n연도  학습행  조기종료행  예측행 | 경계로 뺀 행 | DM 나무 수  조기종료 logloss")
     for y, a, b, c, cuts, n, s in dm_info:
         print(f"{y}  {a:>6,}  {b:>8,}  {c:>6,} | {cuts[0]} / {cuts[1]} / {cuts[2]} | {n:>5}  {s:.4f}")
 
-    if all_mode:   # 비교: 코스피만으로 돌린 DM (저장된 예측, 다시 학습 안 함)
+    if test_mode:
+        pairs, same = (("DM 합본 테스트", dm),), None
+        print(f"\n=== 테스트 {dm['월말'].nunique()}개월 ({dm['월말'].min()} ~ {dm['월말'].max()}) DM 코스피+코스닥 ===")
+    elif all_mode:   # 비교: 코스피만으로 돌린 DM (저장된 예측, 다시 학습 안 함)
         old = pd.read_csv(OUT_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
         old = old[old["월말"] < TEST_START]
         names, same = ("DM 코스피", "DM 합본"), None
@@ -134,7 +156,8 @@ def main():
         same = np.abs(redo["score"].to_numpy() - old["score"].to_numpy()).max()
         print(f"\n기존 모델 다시 학습: 저장된 점수와 최대 차이 {same:.2e}" + (" → 같음, 중요도 사용" if same < 1e-6 else " → 다름, 중요도 버림"))
         print(f"\n=== 84개월 ({dm['월말'].min()} ~ {dm['월말'].max()}) 기존(ret_1~12 순위, 깊이 3) vs DM(입력 16개, 기본값) ===")
-    pairs = ((names[0], old), (names[1], dm))
+    if not test_mode:
+        pairs = ((names[0], old), (names[1], dm))
     rows = {}
     for name, p in pairs:
         rows[name] = report_row(p)
@@ -163,7 +186,7 @@ def main():
     yr = pd.DataFrame(yr).pivot(index="연도", columns="모델")
     print(yr.round({"10−1": 2, "IC": 4, "상위10% 비용 후 초과": 2, "교체율": 1}).to_string())
 
-    print("\n입력 중요도 (total gain 비율, 7개 연도 평균, %):")
+    print(f"\n입력 중요도 (total gain 비율, {len(dm_imp)}개 연도 평균, %):")
     dm_i = pd.DataFrame(dm_imp).mean(axis=1).sort_values(ascending=False) * 100
     print("DM:   " + ", ".join(f"{k} {v:.1f}" for k, v in dm_i.items()))
     if same is not None and same < 1e-6:
