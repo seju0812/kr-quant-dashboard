@@ -30,6 +30,14 @@ monthly_clean.csv (학습용, 원본은 그대로):
 비교에 쓰는 값 (모두 krx_cache/marketcap_KOSPI_{월말}.json.gz, 그날 KRX 전종목 시가총액):
   KRX 원래 종가, 시가총액, 상장주식수. 네이버 수정종가 월 수익률(1+r)과 시총 비율(시총_t / 시총_t-1)을 로그로 비교한다.
   주식수가 그대로인데 둘이 다르면 네이버 가격 쪽 문제, 주식수가 바뀌었으면 분할·병합·증자·감자 영향이다.
+
+연구용 결과 파일(이 폴더의 clean_*.csv, monthly_clean*.csv)은 덮어쓰지 않는다: 하나라도 있으면 멈춘다.
+
+실시간 (LIVE_PLAN.md): monthly_data.py --out live_data/YYYY-MM 결과로
+  .venv/bin/python clean_data.py --all --end-month 2026-12 --out live_data/2026-12 [--fetch-vanished]
+  입력 monthly_*.csv와 결과 clean_*.csv·monthly_clean_all.csv는 모두 그 폴더 (이름은 연구용과 같음).
+  캐시는 그 폴더의 cache/ → 이전 달 live_data/*/cache/ → krx_cache/ 순서로 읽고, 새로 받는 KRX 원래 종가(--fetch-vanished)는
+  그 폴더의 cache/에만 쓴다.
 """
 import gzip
 import json
@@ -68,6 +76,57 @@ CLEAN_CSV = "monthly_clean.csv"
 ALL = False                     # --all: 코스피 + 코스닥 합본 (파일 이름에 _all)
 KOSDAQ_FILES = {"monthly_prices.csv": "monthly_prices_kosdaq.csv", "monthly_features.csv": "monthly_features_kosdaq.csv",
                 "monthly_extremes.csv": "monthly_extremes_kosdaq.csv"}
+DATA_DIR = "."                  # 입력 monthly_*.csv와 결과 파일 폴더 (실시간: live_data/YYYY-MM)
+CACHE_DIRS = [KRX_CACHE]        # 캐시를 읽는 순서. 새로 쓰는 캐시는 WRITE_CACHE
+WRITE_CACHE = KRX_CACHE
+END_LABEL = "2026-11"           # 마지막 달 (안내 문구용)
+LIVE_ROOT = "live_data"
+
+
+def configure_dirs(data_dir, end_month=None):
+    """실시간: 입력·결과는 data_dir(live_data/YYYY-MM), 캐시는 data_dir/cache → 이전 달 → krx_cache. END_DAY는 info.json."""
+    global DATA_DIR, CACHE_DIRS, WRITE_CACHE, END_DAY, END_LABEL, EXIT_UNKNOWN, EXIT_LAST, EXIT_KINDS
+    folder = os.path.normpath(data_dir)
+    if not re.fullmatch(rf"{LIVE_ROOT}/\d{{4}}-\d{{2}}", folder) or (end_month and folder != os.path.join(LIVE_ROOT, end_month)):
+        raise SystemExit(f"실시간 폴더는 {LIVE_ROOT}/YYYY-MM(끝 달) 이어야 합니다: {data_dir}")
+    info = json.load(open(os.path.join(data_dir, "info.json"), encoding="utf-8"))
+    if folder != os.path.join(LIVE_ROOT, f"{info['end_month'][:4]}-{info['end_month'][4:]}"):
+        raise SystemExit(f"{data_dir}/info.json의 끝 달은 {info['end_month']}")
+    DATA_DIR, END_DAY = data_dir, info["end_day"]
+    END_LABEL = f"{END_DAY[:4]}-{END_DAY[4:6]}"
+    WRITE_CACHE = os.path.join(data_dir, "cache")
+    import glob
+    others = sorted((d for d in glob.glob(os.path.join(LIVE_ROOT, "*", "cache")) if os.path.normpath(d) != WRITE_CACHE), reverse=True)
+    CACHE_DIRS = [WRITE_CACHE] + others + [KRX_CACHE]
+    EXIT_UNKNOWN, EXIT_LAST = f"{END_LABEL}까지 정지 (결과 모름)", f"마지막 달 (다음 월말 없음)"
+    EXIT_KINDS = [EXIT_NEXT, EXIT_RESUMED, EXIT_DELISTED, EXIT_VANISHED, EXIT_KRX_LIQ, EXIT_ZERO, EXIT_UNKNOWN, EXIT_LAST]
+
+
+def inp(name):
+    return os.path.join(DATA_DIR, name)
+
+
+def out(name):
+    return os.path.join(DATA_DIR, name)
+
+
+def cache_file(name):
+    """CACHE_DIRS에서 처음 찾은 경로 (없으면 쓰기 폴더 경로)."""
+    for d in CACHE_DIRS:
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(WRITE_CACHE, name)
+
+
+def research_guard():
+    """연구용 폴더에서는 결과 파일을 덮어쓰지 않는다."""
+    if DATA_DIR != ".":
+        return
+    names = [CLEAN_CSV, OUT_TYPES, OUT_EXTREMES, OUT_MISMATCH, OUT_KRX_NAVER, OUT_BLANKS, OUT_VANISHED] + ([OUT_UNNAMED] if ALL else [])
+    exists = [n for n in names if os.path.exists(n)]
+    if exists:
+        raise SystemExit(f"연구용 결과 {exists}가 이미 있습니다. 덮어쓰지 않습니다 (실시간은 --end-month/--out).")
 
 
 def configure_all():
@@ -83,10 +142,10 @@ def configure_all():
 
 def read_market_csv(name):
     """코스피 CSV (합본 모드면 코스닥 CSV를 아래에 붙이고 '시장' 열을 단다)."""
-    kospi = pd.read_csv(name, dtype={"종목코드": str}, encoding="utf-8-sig")
+    kospi = pd.read_csv(inp(name), dtype={"종목코드": str}, encoding="utf-8-sig")
     if not ALL:
         return kospi
-    kosdaq = pd.read_csv(KOSDAQ_FILES[name], dtype={"종목코드": str}, encoding="utf-8-sig")
+    kosdaq = pd.read_csv(inp(KOSDAQ_FILES[name]), dtype={"종목코드": str}, encoding="utf-8-sig")
     return pd.concat([kospi.assign(시장="KOSPI"), kosdaq.assign(시장="KOSDAQ")], ignore_index=True)
 LOOKBACK = 12
 FEATURE_COLUMNS = [f"ret_{k}" for k in range(1, LOOKBACK + 1)] + ["mom_12_1"]
@@ -104,9 +163,10 @@ def load_names():
     names = {}
     cc = pd.read_csv("corp_codes.csv", dtype=str)
     names.update(dict(zip(cc["stock_code"], cc["corp_name"])))
-    for n in sorted(os.listdir(KRX_CACHE)):  # 날짜순: 나중 이름이 앞 이름을 덮는다
+    files = {n: os.path.join(d, n) for d in CACHE_DIRS[::-1] if os.path.isdir(d) for n in os.listdir(d)}
+    for n in sorted(files):  # 날짜순: 나중 이름이 앞 이름을 덮는다
         if n.startswith("tickers_KOSPI_") or (ALL and n.startswith(("tickers_KOSDAQ_", "tickers_KONEX_"))):
-            with gzip.open(os.path.join(KRX_CACHE, n), "rt", encoding="utf-8") as f:
+            with gzip.open(files[n], "rt", encoding="utf-8") as f:
                 names.update(json.load(f))
     return names
 
@@ -149,7 +209,7 @@ def cap_tables(month_ends):
     for m in month_ends:
         out[m] = {}
         for market in (("KOSPI", "KOSDAQ") if ALL else ("KOSPI",)):
-            path = os.path.join(KRX_CACHE, f"marketcap_{market}_{m.replace('-', '')}.json.gz")
+            path = cache_file(f"marketcap_{market}_{m.replace('-', '')}.json.gz")
             with gzip.open(path, "rt", encoding="utf-8") as f:
                 part = json.load(f)
             assert not set(part) & set(out[m]), f"{m}: 두 시장에 같은 종목"
@@ -202,6 +262,7 @@ def judge(r):
 
 
 def main():
+    research_guard()
     prices = read_market_csv(PRICES_CSV)
     extremes = read_market_csv(EXTREMES_CSV)
     assert not prices.duplicated(["월말", "종목코드"]).any(), "같은 월말·종목이 두 번 (두 시장에 동시 상장?)"
@@ -218,7 +279,7 @@ def main():
         types.append({"종목코드": c, "이름": names.get(c, ""), "종류": kind, "근거": why, "애매": unclear,
                       "행 수": int(rows_per_code[c])})
     types = pd.DataFrame(types)
-    types.to_csv(OUT_TYPES, index=False, encoding="utf-8-sig")
+    types.to_csv(out(OUT_TYPES), index=False, encoding="utf-8-sig")
     print("=" * 70, "\n1) 종목 종류 (월말 행 기준 제외 규모 포함)")
     summary = types.groupby("종류").agg(종목수=("종목코드", "size"), 행수=("행 수", "sum"))
     print(summary.to_string())
@@ -237,7 +298,7 @@ def main():
                              "월 변동 중앙(%)": g["수정종가"].apply(lambda x: (x.pct_change().abs().median() or 0) * 100)})
         un = un.join(info, on="종목코드")
         un["스팩 같은 가격"] = un["중앙 종가"].between(1900, 2600) & (un["월 변동 중앙(%)"] < 1.5)
-        un.to_csv(OUT_UNNAMED, index=False, encoding="utf-8-sig")
+        un.to_csv(out(OUT_UNNAMED), index=False, encoding="utf-8-sig")
         print(f"이름을 못 찾은 종목 {len(un)}개 (corp_codes.csv·KRX 종목 목록 캐시에 없음) → {OUT_UNNAMED}")
         print(f"  시장별 {un['시장'].value_counts().to_dict()}, 종류(코드 기준) {un['종류'].value_counts().to_dict()}, "
               f"스팩 같은 가격(중앙 종가 1,900~2,600원, 월 변동 중앙 1.5% 미만) {int(un['스팩 같은 가격'].sum())}개")
@@ -261,7 +322,7 @@ def main():
     ext["꼭 볼 종목"] = ext["종목코드"].isin(MUST_CHECK)
     cols = ["월말", "종목코드", "이름", "종류", "수익률(%)", "판정", "근거", "정수배", "꼭 볼 종목",
             "전월 네이버", "이번 달 네이버", "전월 KRX 종가", "이번 달 KRX 종가", "시총비", "주식수비"]
-    ext[cols].to_csv(OUT_EXTREMES, index=False, encoding="utf-8-sig")
+    ext[cols].to_csv(out(OUT_EXTREMES), index=False, encoding="utf-8-sig")
     print("=" * 70, f"\n2) 극단값 {len(ext)}건 판정 → {OUT_EXTREMES}")
     print(ext["판정"].value_counts().to_string())
     print(pd.crosstab(ext["종류"], ext["판정"]).to_string())
@@ -279,7 +340,7 @@ def main():
     mis["주식수 변화"] = (mis["주식수비"] - 1).abs() > SHARE_TOL
     mis["크기"] = mis["로그차(가격-시총)"].abs()
     mis = mis.sort_values("크기", ascending=False)
-    mis.drop(columns="크기").to_csv(OUT_MISMATCH, index=False, encoding="utf-8-sig")
+    mis.drop(columns="크기").to_csv(out(OUT_MISMATCH), index=False, encoding="utf-8-sig")
     have = comp["로그차(가격-시총)"].notna().sum()
     print("=" * 70, f"\n3) 월 수익률 vs 시총 변화율이 |로그차| > {MISMATCH_TOL} (약 ±35%) 어긋난 경우: "
           f"{len(mis)}건 / 비교 가능 {have}건 → {OUT_MISMATCH}")
@@ -291,9 +352,9 @@ def main():
     print(top[["월말", "종목코드", "이름", "종류", "네이버 가격비", "KRX 종가비", "시총비", "주식수비", "로그차(가격-시총)"]].to_string(index=False))
 
     # 4) 2026-10, 2026-11 KRX 원래 종가 vs 네이버
-    print("=" * 70, "\n4) 2026-10, 2026-11 월말 KRX 원래 종가 vs 네이버 수정종가")
-    out = []
-    for m in [x for x in months if x[:7] in ("2026-10", "2026-11")]:
+    print("=" * 70, f"\n4) {months[-2][:7]}, {months[-1][:7]} 월말 KRX 원래 종가 vs 네이버 수정종가")
+    rows4 = []
+    for m in months[-2:]:
         day = m.replace("-", "")
         for t, p in prices[prices["월말"] == m][["종목코드", "수정종가"]].itertuples(index=False):
             k = caps[m].get(t)
@@ -307,9 +368,9 @@ def main():
                 near = [(d, c) for d, c in series[max(0, (i or 0) - 5):(i or 0) + 6]] if i is not None else []
                 row["네이버 마지막 날짜"] = series[-1][0] if not i else days[i]
                 row["KRX 종가와 같은 네이버 날짜(±5거래일)"] = ",".join(d for d, c in near if abs(c - k[0]) < 0.5)
-            out.append(row)
-    kn = pd.DataFrame(out)
-    kn.to_csv(OUT_KRX_NAVER, index=False, encoding="utf-8-sig")
+            rows4.append(row)
+    kn = pd.DataFrame(rows4)
+    kn.to_csv(out(OUT_KRX_NAVER), index=False, encoding="utf-8-sig")
     for m, g in kn.groupby("월말"):
         diff = g[(g["네이버"] - g["KRX 종가"]).abs() > 0.5]
         shifted = diff[diff["KRX 종가와 같은 네이버 날짜(±5거래일)"].fillna("") != ""]
@@ -329,9 +390,9 @@ def main():
 
 def load_daily(code):
     """네이버 일별 [[날짜, 수정종가, 거래량], ...] (monthly_data.py --volumes가 받은 캐시)."""
-    path = os.path.join(KRX_CACHE, f"naverv_{code}_{HISTORY_START}_{END_DAY}.json.gz")
+    path = cache_file(f"naverv_{code}_{HISTORY_START}_{END_DAY}.json.gz")
     if ALL and not os.path.exists(path):   # 코스닥 종목 (코스피로 옮긴 종목은 코스피 캐시와 종가가 같음을 확인함)
-        path = os.path.join(KRX_CACHE, f"naverv_kosdaq_{code}_{HISTORY_START}_{END_DAY}.json.gz")
+        path = cache_file(f"naverv_kosdaq_{code}_{HISTORY_START}_{END_DAY}.json.gz")
     with gzip.open(path, "rt", encoding="utf-8") as f:
         return json.load(f)
 
@@ -340,9 +401,9 @@ def check_volume_cache(codes):
     """5) 거래량 캐시(naverv_)의 날짜·종가가 처음 받은 종가 캐시(naver_)와 같은지."""
     bad = []
     for c in codes:
-        if not os.path.exists(os.path.join(KRX_CACHE, f"naver_{c}_{HISTORY_START}_{END_DAY}.json.gz")):
-            continue   # 코스닥은 처음부터 거래량까지 한 번에 받아서 옛 종가 캐시가 없다
-        with gzip.open(os.path.join(KRX_CACHE, f"naver_{c}_{HISTORY_START}_{END_DAY}.json.gz"), "rt", encoding="utf-8") as f:
+        if not os.path.exists(cache_file(f"naver_{c}_{HISTORY_START}_{END_DAY}.json.gz")):
+            continue   # 코스닥은 처음부터 거래량까지 한 번에 받아서 옛 종가 캐시가 없다 (실시간 달도 없음)
+        with gzip.open(cache_file(f"naver_{c}_{HISTORY_START}_{END_DAY}.json.gz"), "rt", encoding="utf-8") as f:
             old = json.load(f)
         new = load_daily(c)
         if [d for d, _ in old] != [d for d, _, _ in new] or any(abs(a[1] - b[1]) > 1e-9 for a, b in zip(old, new)):
@@ -423,7 +484,7 @@ def build(months, types, ext, mis):
     print(f"빈칸 처리한 달 (보통주): 2) 극단값 {n2}개, 3) 수정 누락 {n3}개 추가, "
           f"4) 주식수 그대로 {len(same_shares)}건 중 빈칸 {n4_blank}개 / 유지·표시 {n4_keep}개 (2·3과 겹침 {len(same_shares) - n4_blank - n4_keep}개)")
     pd.DataFrame([(t, m, r) for (t, m), r in sorted(blank.items())], columns=["종목코드", "월말", "이유"]
-                 ).to_csv(OUT_BLANKS, index=False, encoding="utf-8-sig")
+                 ).to_csv(out(OUT_BLANKS), index=False, encoding="utf-8-sig")
 
     # 6) 월말 거래정지
     end_day = {m: m.replace("-", "") for m in months}
@@ -479,9 +540,9 @@ def build(months, types, ext, mis):
         else:
             df.loc[ix, ["exit_kind", "exit_date", "next_ret", "hold_end"]] = [EXIT_ZERO, months[idx[m] + 1], -1.0, idx[m] + 1]
     if missing:
-        pd.DataFrame(missing, columns=["종목코드", "월말"]).to_csv(OUT_VANISHED_TODO, index=False, encoding="utf-8-sig")
-        raise SystemExit(f"KRX 원래 종가 캐시가 없는 행 {len(missing)}개 → {OUT_VANISHED_TODO}. "
-                         "먼저 .venv/bin/python clean_data.py --fetch-vanished (KRX 로그인 1번, 종목마다 1번 조회)")
+        pd.DataFrame(missing, columns=["종목코드", "월말"]).to_csv(out(OUT_VANISHED_TODO), index=False, encoding="utf-8-sig")
+        raise SystemExit(f"KRX 원래 종가 캐시가 없는 행 {len(missing)}개 → {out(OUT_VANISHED_TODO)}. "
+                         "먼저 같은 인자에 --fetch-vanished를 붙여 실행 (KRX 로그인 1번, 종목마다 1번 조회)")
     hold_blank = pd.Series([any((t, months[j]) in blank for j in range(idx[m] + 1, int(e) + 1))
                             for t, m, e in zip(df["종목코드"], df["월말"], df["hold_end"])], index=df.index)
     kinds = df["exit_kind"].value_counts()
@@ -495,14 +556,14 @@ def build(months, types, ext, mis):
     van.insert(1, "이름", van["종목코드"].map(names))
     van["네이버 마지막 행"] = [bt_dash(daily_by_code[t][-1][0]) for t in van["종목코드"]]
     van["합병 메모"] = van["종목코드"].map(VANISHED_MERGERS).fillna("")
-    van.to_csv(OUT_VANISHED, index=False, encoding="utf-8-sig")
+    van.to_csv(out(OUT_VANISHED), index=False, encoding="utf-8-sig")
 
     df = df[df["exit_kind"] != EXIT_UNKNOWN]
-    steps.append(("1) 2026-11까지 정지 중이라 결과 모름", len(df)))
+    steps.append((f"1) {END_LABEL}까지 정지 중이라 결과 모름", len(df)))
     df = df[~hold_blank.reindex(df.index)]
     steps.append(("1) 보유 기간에 빈칸 달(수정 누락 등)", len(df)))
     df = df[df["exit_kind"] != EXIT_LAST]
-    steps.append(("라벨 없음 (마지막 달 2026-11)", len(df)))
+    steps.append((f"라벨 없음 (마지막 달 {END_LABEL})", len(df)))
     df = df[df[FEATURE_COLUMNS].notna().all(axis=1)]
     steps.append(("2) 과거 12개월 특징이 다 있는 행만", len(df)))
 
@@ -515,7 +576,7 @@ def build(months, types, ext, mis):
     df["next_decile"] = ((ranks - 1) * 10 // sizes + 1).astype(int)
     checked = df.copy()
     df = df[["월말", "종목코드"] + (["시장"] if ALL else []) + FEATURE_COLUMNS + LABEL_COLUMNS + MARK_COLUMNS]
-    df.to_csv(CLEAN_CSV, index=False, encoding="utf-8-sig")
+    df.to_csv(out(CLEAN_CSV), index=False, encoding="utf-8-sig")
 
     print("\n단계별 행 수:")
     prev = None
@@ -541,7 +602,7 @@ def build(months, types, ext, mis):
 def krx_raw_path(code, month_end):
     start = month_end.replace("-", "")
     end = f"{int(start[:4]) + 1}{start[4:]}"
-    return os.path.join(KRX_CACHE, f"krxraw_{code}_{start}_{end}.json.gz"), start, end
+    return cache_file(f"krxraw_{code}_{start}_{end}.json.gz"), start, end
 
 
 def load_krx_raw(code, month_end):
@@ -555,7 +616,7 @@ def load_krx_raw(code, month_end):
 
 def fetch_vanished():
     """OUT_VANISHED_TODO의 행마다 KRX 개별종목 시세(원래 종가)를 딱 1번 조회해 캐시 (빈 결과도 저장 → 다시 조회 안 함)."""
-    todo = pd.read_csv(OUT_VANISHED_TODO, dtype={"종목코드": str}, encoding="utf-8-sig")
+    todo = pd.read_csv(out(OUT_VANISHED_TODO), dtype={"종목코드": str}, encoding="utf-8-sig")
     import contextlib
     import io
     with contextlib.redirect_stdout(io.StringIO()):   # 로그인 안내문(아이디 포함) 숨김
@@ -576,6 +637,7 @@ def fetch_vanished():
             note = f"ISIN {isin}"
         except Exception as e:  # 조회 실패도 '자료 없음'으로 저장 (한 번만 조회)
             rows, note = [], f"조회 실패 {type(e).__name__}: {str(e)[:60]}"
+        os.makedirs(os.path.dirname(path), exist_ok=True)   # 없던 캐시는 쓰기 폴더(실시간: live_data/YYYY-MM/cache)에
         with gzip.open(path, "wt", encoding="utf-8") as f:
             json.dump({"rows": sorted(rows), "note": note}, f, ensure_ascii=False)
         traded = [r for r in rows if r[0] > start and r[2] > 0]
@@ -648,10 +710,20 @@ def verify(df, feats, prices, blank, susp, months, idx, common):
 
 
 if __name__ == "__main__":
-    import sys
-    if "--all" in sys.argv:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--all", action="store_true", help="코스피 + 코스닥 합본 (파일 이름에 _all)")
+    ap.add_argument("--fetch-vanished", action="store_true", help="vanished_todo의 KRX 원래 종가를 1번씩 조회")
+    ap.add_argument("--end-month", metavar="YYYY-MM", help="실시간: 끝 달 (--out과 같이)")
+    ap.add_argument("--out", metavar="DIR", help="실시간: live_data/YYYY-MM (입력도 이 폴더)")
+    a = ap.parse_args()
+    if bool(a.end_month) != bool(a.out):
+        raise SystemExit("--end-month와 --out은 같이 주세요.")
+    if a.all:
         configure_all()
-    if "--fetch-vanished" in sys.argv:
+    if a.out:
+        configure_dirs(a.out, a.end_month)
+    if a.fetch_vanished:
         fetch_vanished()
     else:
         main()

@@ -82,6 +82,8 @@ CALENDAR_TICKER = "005930"  # 거래일 달력을 만들 때 쓰는 종목 (삼�
 KOSPI_INDEX = "1001"        # KRX 지수 코드: 코스피
 
 KRX_CACHE = "krx_cache"
+CACHE_READ_DIRS = []     # 읽기만 하는 캐시 폴더 (실시간 실행: 새 캐시는 live_data/YYYY-MM/cache에 쓰고 krx_cache는 읽기만)
+OFFLINE = False          # True면 캐시에 없을 때 받지 않고 오류 (리허설용)
 MACRO_CSV = "macro.csv"
 PICKS_CSV = "backtest_picks.csv"
 UNIVERSE_CSV = "backtest_universe.csv"
@@ -185,9 +187,12 @@ def cached(name, fetch):
     과거 날짜의 시세는 바뀌지 않으므로 기한 없이 재사용한다 (빈 결과는 저장하지 않음).
     """
     path = os.path.join(KRX_CACHE, name + ".json.gz")
-    if os.path.exists(path):
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            return json.load(f)
+    for p in [path] + [os.path.join(d, name + ".json.gz") for d in CACHE_READ_DIRS]:
+        if os.path.exists(p):
+            with gzip.open(p, "rt", encoding="utf-8") as f:
+                return json.load(f)
+    if OFFLINE:
+        raise KrxError(f"오프라인 실행인데 캐시에 없음: {name}")
     with contextlib.redirect_stdout(io.StringIO()):  # pykrx의 로그인·오류 안내문은 숨긴다
         data = fetch()
     if data:

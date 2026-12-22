@@ -107,6 +107,8 @@ def year_model(data, y):
 def live_rows(data, month):
     """그달 월말 예측 대상 (정답이 필요 없는 clean_data 규칙만). (행, 단계별 개수)."""
     cd.configure_all()
+    if os.path.normpath(data) != ".":   # 실시간 폴더: 그 달 END_DAY와 캐시 순서 (live_data/YYYY-MM/info.json)
+        cd.configure_dirs(data)
     feats = pd.concat([read(data, "feat_kospi").assign(시장="KOSPI"), read(data, "feat_kosdaq").assign(시장="KOSDAQ")],
                       ignore_index=True)
     months = sorted(feats["월말"].unique())

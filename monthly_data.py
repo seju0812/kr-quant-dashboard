@@ -31,19 +31,56 @@ monthly_features.csv : 종목·월말마다
 
 중간에 끊겨도: KRX 목록과 네이버 종가는 krx_cache/에 종목·날짜별로 저장돼서, 다시 실행하면 받은 것은 건너뛴다.
 응답 없는 연결은 30초 뒤 끊는다 (socket 기본값 + requests 둘 다).
+
+연구용 결과 파일(이 폴더의 monthly_*.csv)은 덮어쓰지 않는다: 이미 있으면 멈춘다.
+
+실시간 (LIVE_PLAN.md): 끝 달과 출력 폴더를 주면 live_data/YYYY-MM/에만 쓴다.
+  .venv/bin/python monthly_data.py --end-month 2026-12 --last-day 20261230 --out live_data/2026-12
+  .venv/bin/python monthly_data.py --end-month 2026-12 --last-day 20261230 --out live_data/2026-12 --market kosdaq
+  - 결과 CSV(이름은 연구용과 같음)와 info.json은 live_data/YYYY-MM/, 새 캐시는 live_data/YYYY-MM/cache/.
+    krx_cache/와 이전 달 live_data/*/cache/는 읽기만 한다.
+  - --last-day: 그달 마지막 거래일. 네이버 달력(삼성전자)의 그달 마지막 거래일과 같아야 하고,
+    그날 20:00(KST, 넥스트레이드 애프터마켓 끝) 전에는 실행하지 않는다.
+  - 네이버 일별은 이전 캐시에 새 달만 이어 붙인다. 이전 캐시 끝 달의 전달 1일부터 같이 받아 겹치는 날짜를 비교하고
+    (날짜·수정종가·거래량), 하나라도 다르면(분할·병합 등으로 수정주가가 바뀜) 그 종목은 처음부터 다시 받는다.
+    겹치는 기간에 행이 없고(거래 끝남) 이번 달 목록에도 없는 종목은 받지 않고 그대로 쓴다. 결과는 naver_update.csv.
+  - --offline: 받지 않고 캐시만 쓴다 (캐시에 없으면 오류). 리허설용.
 """
 import argparse
+import calendar
 import csv
 import datetime
+import glob
+import json
 import os
+import re
 import socket
 import sys
 import time
 
 import pandas as pd
 
-import backtest as bt  # pykrx·KRX 로그인·krx_cache 도우미를 같이 쓴다
+KST = datetime.timezone(datetime.timedelta(hours=9))
+LAST_DAY_READY = datetime.time(20, 0)   # 마지막 거래일 이 시각(KST, 넥스트레이드 애프터마켓 끝) 뒤에만 실시간 실행
+
+
+def early_checks(argv):
+    """backtest를 import하면 pykrx가 그 자리에서 KRX에 로그인한다(.env에 아이디가 있으면). 그 전에 할 확인."""
+    if "--offline" in argv:   # 오프라인: 로그인하지 않게 아이디를 비운다 (load_dotenv는 이미 있는 값을 덮지 않음)
+        os.environ["KRX_ID"] = os.environ["KRX_PW"] = ""
+    elif "--last-day" in argv:
+        day = argv[argv.index("--last-day") + 1]
+        ready = datetime.datetime.combine(datetime.date(int(day[:4]), int(day[4:6]), int(day[6:])), LAST_DAY_READY, tzinfo=KST)
+        if datetime.datetime.now(KST) < ready:
+            sys.exit(f"{ready:%Y-%m-%d %H:%M} KST 뒤에 실행하세요 (그날 거래가 다 끝난 뒤). KRX 로그인 전이라 아무것도 받지 않았습니다.")
+
+
+if __name__ == "__main__":
+    early_checks(sys.argv)
+
+import backtest as bt  # noqa: E402  pykrx·KRX 로그인·krx_cache 도우미를 같이 쓴다
 import ast
+import gzip
 
 import requests
 
@@ -67,6 +104,14 @@ MARKET = "KOSPI"
 CACHE_PREFIX = "naverv_"        # 네이버 일별 캐시 이름 앞부분 (코스닥: naverv_kosdaq_)
 CALENDAR_PREFIX = "naverv_"     # 월말 달력(삼성전자)은 늘 KOSPI 캐시
 EXTREMES_CSV = "monthly_extremes.csv"
+RESEARCH_CACHE = "krx_cache"
+LIVE_ROOT = "live_data"
+LIVE = False                    # --end-month/--out으로 실행 중
+OUT_DIR = "."
+ACTIVE = None                   # 실시간: 이번 달 목록에 있는 종목 (없으면 모두 받음)
+UPDATE_LOG = []                 # 실시간: 종목별 네이버 캐시 갱신 방식
+UPDATE_CSV = "naver_update.csv"
+CACHE_NAME = re.compile(r"^(naverv_(?:kosdaq_)?)([0-9A-Z]+)_(\d{8})_(\d{8})\.json\.gz$")
 
 
 def configure(market):
@@ -79,31 +124,107 @@ def configure(market):
         MISSING_CSV, EXTREMES_CSV = "monthly_missing_kosdaq.csv", "monthly_extremes_kosdaq.csv"
 
 
-def daily_rows(ticker, start=HISTORY_START, end=END_DAY, prefix=None):
+def configure_live(end_month, out, offline):
+    """끝 달·출력 폴더 지정 (실시간). 결과·새 캐시는 out에만, krx_cache와 이전 달 캐시는 읽기만."""
+    global END_MONTH, END_DAY, PRICES_CSV, FEATURES_CSV, MISSING_CSV, EXTREMES_CSV, LIVE, OUT_DIR
+    y, m = int(end_month[:4]), int(end_month[5:7])
+    want = os.path.join(LIVE_ROOT, f"{y}-{m:02d}")
+    if os.path.normpath(out) != want:
+        raise SystemExit(f"--out은 {want} 이어야 합니다 (실시간 데이터는 live_data/YYYY-MM/에만).")
+    END_MONTH, END_DAY = f"{y}{m:02d}", f"{y}{m:02d}{calendar.monthrange(y, m)[1]:02d}"
+    PRICES_CSV, FEATURES_CSV, MISSING_CSV, EXTREMES_CSV = (os.path.join(out, n) for n in
+                                                           (PRICES_CSV, FEATURES_CSV, MISSING_CSV, EXTREMES_CSV))
+    LIVE, OUT_DIR = True, out
+    os.makedirs(out, exist_ok=True)
+    bt.KRX_CACHE = os.path.join(out, "cache")
+    others = sorted(d for d in glob.glob(os.path.join(LIVE_ROOT, "*", "cache")) if os.path.normpath(d) != os.path.normpath(bt.KRX_CACHE))
+    bt.CACHE_READ_DIRS = [RESEARCH_CACHE] + others[::-1]
+    bt.OFFLINE = offline
+
+
+_INDEX = None
+
+
+def previous_cache(prefix, ticker, start, end):
+    """이 종목의 끝 날짜가 end보다 이른 캐시 중 가장 늦은 것 (끝 날짜, 경로). 없으면 None."""
+    global _INDEX
+    if _INDEX is None:
+        _INDEX = {}
+        for d in [bt.KRX_CACHE] + bt.CACHE_READ_DIRS:
+            for n in (os.listdir(d) if os.path.isdir(d) else []):
+                k = CACHE_NAME.match(n)
+                if k:
+                    _INDEX.setdefault(k.group(1, 2, 3), []).append((k.group(4), os.path.join(d, n)))
+    old = [x for x in _INDEX.get((prefix, ticker, start), []) if x[0] < end]
+    return max(old) if old else None
+
+
+def overlap_start(old_end):
+    p = datetime.date(int(old_end[:4]), int(old_end[4:6]), 1) - datetime.timedelta(days=1)
+    return f"{p.year}{p.month:02d}01"   # 이전 캐시 끝 달의 전달 1일
+
+
+def same_rows(a, b):
+    return len(a) == len(b) and all(x[0] == y[0] and abs(x[1] - y[1]) <= 1e-9 * max(1.0, abs(y[1])) and x[2] == y[2]
+                                    for x, y in zip(a, b))
+
+
+def extend_rows(old, old_end, new_end, fetch, active):
+    """이전 캐시 old(끝 old_end)에 new_end까지 이어 붙인다. (행, 방식, 메모). fetch(start, end) → 네이버 행."""
+    ov = overlap_start(old_end)
+    tail = [r for r in old if r[0] >= ov]
+    if not tail and not active:
+        return old, "그대로 (겹치는 기간 거래 없음, 이번 달 목록에 없음)", ""
+    got = fetch(ov, new_end)
+    seen = [r for r in got if r[0] <= old_end]
+    if same_rows(seen, tail):
+        return old + [r for r in got if r[0] > old_end], "이어 받기", ""
+    diff = next((f"{x[0]} 이전 {x[1:]} → 새 {y[1:]}" for x, y in zip(tail, seen) if not same_rows([x], [y])),
+                f"겹치는 행 수 이전 {len(tail)} → 새 {len(seen)}")
+    return fetch(HISTORY_START, new_end), "전체 다시 (겹치는 기간 값이 바뀜)", diff
+
+
+def naver_fetch(ticker, start, end):
+    params = dict(symbol=ticker, requestType=1, startTime=start, endTime=end, timeframe="day")
+    for attempt in range(MAX_TRIES):
+        try:
+            r = requests.get(NAVER_URL, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=bt.REQUEST_TIMEOUT)
+            r.raise_for_status()
+            rows = ast.literal_eval(r.text.strip())
+            assert rows and rows[0][4] == "종가" and rows[0][5] == "거래량", f"응답 모양이 다름: {r.text[:80]!r}"
+            time.sleep(NAVER_PAUSE)
+            return sorted([str(x[0]), float(x[4]), int(x[5] or 0)] for x in rows[1:] if x[4] and float(x[4]) > 0)
+        except Exception:  # 응답 없음(30초)·끊김·이상한 응답 → 쉬었다가 다시
+            if attempt == MAX_TRIES - 1:
+                raise
+            time.sleep(2 + attempt * 3)
+
+
+def daily_rows(ticker, start=None, end=None, prefix=None):
     """네이버 일별 [[YYYYMMDD, 수정종가, 거래량], ...]. krx_cache/naverv_*.json.gz에 저장 (빈 결과는 저장 안 함 → 다음에 재시도).
 
     응답은 [['날짜', '시가', '고가', '저가', '종가', '거래량', ...], ["20081201", ...], ...] 모양의 파이썬 리터럴 글자.
     거래정지일도 '시가·고가·저가 0, 거래량 0, 종가 = 직전 종가'인 행으로 들어 있다 → 거래량 0이면 그날 정지(거래 없음).
     (처음 버전은 naver_*.json.gz에 날짜·종가만 저장했다. clean_data.py가 두 캐시의 종가가 같은지 확인한다)
     """
+    start, end, prefix = start or HISTORY_START, end or END_DAY, prefix or CACHE_PREFIX
+
     def fetch():
-        params = dict(symbol=ticker, requestType=1, startTime=start, endTime=end, timeframe="day")
-        for attempt in range(MAX_TRIES):
-            try:
-                r = requests.get(NAVER_URL, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=bt.REQUEST_TIMEOUT)
-                r.raise_for_status()
-                rows = ast.literal_eval(r.text.strip())
-                assert rows and rows[0][4] == "종가" and rows[0][5] == "거래량", f"응답 모양이 다름: {r.text[:80]!r}"
-                time.sleep(NAVER_PAUSE)
-                return sorted([str(x[0]), float(x[4]), int(x[5] or 0)] for x in rows[1:] if x[4] and float(x[4]) > 0)
-            except Exception:  # 응답 없음(30초)·끊김·이상한 응답 → 쉬었다가 다시
-                if attempt == MAX_TRIES - 1:
-                    raise
-                time.sleep(2 + attempt * 3)
-    return bt.cached(f"{prefix or CACHE_PREFIX}{ticker}_{start}_{end}", fetch)
+        prev = previous_cache(prefix, ticker, start, end) if LIVE else None
+        if prev is None:
+            if LIVE:
+                UPDATE_LOG.append({"캐시": prefix, "종목코드": ticker, "방식": "전체 (이전 캐시 없음)", "이전 끝": "", "메모": ""})
+            return naver_fetch(ticker, start, end)
+        with gzip.open(prev[1], "rt", encoding="utf-8") as f:
+            old = json.load(f)
+        active = ACTIVE is None or ticker in ACTIVE
+        rows, how, note = extend_rows(old, prev[0], end, lambda a, b: naver_fetch(ticker, a, b), active)
+        UPDATE_LOG.append({"캐시": prefix, "종목코드": ticker, "방식": how, "이전 끝": prev[0], "메모": note})
+        return rows
+    return bt.cached(f"{prefix}{ticker}_{start}_{end}", fetch)
 
 
-def adjusted_closes(ticker, start=HISTORY_START, end=END_DAY):
+def adjusted_closes(ticker, start=None, end=None):
     """네이버 수정종가 [[YYYYMMDD, 종가], ...] (daily_rows에서 거래량을 뺀 것)."""
     return [[d, c] for d, c, _ in daily_rows(ticker, start, end)]
 
@@ -120,8 +241,9 @@ def month_ends():
     return ends
 
 
-def series_path(ticker):
-    return os.path.join(bt.KRX_CACHE, f"{CACHE_PREFIX}{ticker}_{HISTORY_START}_{END_DAY}.json.gz")
+def have_series(ticker):
+    name = f"{CACHE_PREFIX}{ticker}_{HISTORY_START}_{END_DAY}.json.gz"
+    return any(os.path.exists(os.path.join(d, name)) for d in [bt.KRX_CACHE] + bt.CACHE_READ_DIRS)
 
 
 def monthly_last(series):
@@ -148,8 +270,22 @@ def main():
     parser.add_argument("--test", metavar="종목코드", help="그 종목 하나만 받아 월말 종가 몇 개를 보여 주고 끝")
     parser.add_argument("--market", choices=["kospi", "kosdaq"], default="kospi",
                         help="kosdaq: 파일 monthly_*_kosdaq.csv, 캐시 naverv_kosdaq_*, 종목·시총 marketcap_KOSDAQ_* (KOSPI 것은 안 건드림)")
+    parser.add_argument("--end-month", metavar="YYYY-MM", help="실시간: 끝 달 (--out, --last-day와 같이)")
+    parser.add_argument("--last-day", metavar="YYYYMMDD", help="실시간: 그달 마지막 거래일")
+    parser.add_argument("--out", metavar="DIR", help="실시간: 출력 폴더 live_data/YYYY-MM")
+    parser.add_argument("--offline", action="store_true", help="받지 않고 캐시만 사용 (없으면 오류)")
     args = parser.parse_args()
     configure(args.market)
+    if bool(args.end_month) != bool(args.out) or (args.end_month and not args.last_day):
+        raise SystemExit("--end-month, --last-day, --out은 같이 주세요.")
+    if args.end_month:
+        configure_live(args.end_month, args.out, args.offline)
+    if args.offline:
+        bt.OFFLINE = True
+    if not (LIVE or args.volumes or args.test or args.plan):
+        exists = [p for p in (PRICES_CSV, FEATURES_CSV, MISSING_CSV, EXTREMES_CSV) if os.path.exists(p)]
+        if exists:
+            raise SystemExit(f"연구용 파일 {exists}가 이미 있습니다. 덮어쓰지 않습니다 (실시간은 --end-month/--out).")
     sys.stdout.reconfigure(line_buffering=True)
     socket.setdefaulttimeout(bt.REQUEST_TIMEOUT)
     bt.set_request_timeout(bt.REQUEST_TIMEOUT)  # requests는 timeout=None을 직접 넘겨서 socket 기본값을 무시한다
@@ -185,6 +321,8 @@ def main():
     out_months = [m for m in months if START_MONTH <= m <= END_MONTH]
     print(f"월말 {len(out_months)}개 ({out_months[0]} ~ {out_months[-1]}), 종가는 {HISTORY_START} ~ {END_DAY}")
     assert out_months[0] == START_MONTH and out_months[-1] == END_MONTH, "거래일 달력이 기간을 다 덮지 못함"
+    if LIVE and ends[END_MONTH] != args.last_day:
+        raise SystemExit(f"네이버 달력의 {END_MONTH} 마지막 거래일은 {ends[END_MONTH]}, --last-day는 {args.last_day}")
 
     # 1) 월말마다 KOSPI 상장 종목과 시가총액 (KRX, 달마다 1번 호출, 캐시)
     listed = {}
@@ -192,8 +330,13 @@ def main():
         listed[m] = bt.market_caps(ends[m], MARKET)     # {종목코드: [종가, 시가총액, 상장주식수]}
         if i % 24 == 0 or i == len(out_months):
             print(f"  종목 목록 [{i}/{len(out_months)}] {time.time() - started:.0f}초")
+    if LIVE:   # 새 상장 종목 이름 (clean_data.py 종류 판단용). KRX 단계를 네이버보다 먼저 끝낸다
+        global ACTIVE
+        ACTIVE = set(listed[END_MONTH])
+        if not bt.OFFLINE:
+            bt.listed_tickers(ends[END_MONTH], MARKET)
     tickers = sorted({t for caps in listed.values() for t in caps})
-    todo = [t for t in tickers if not os.path.exists(series_path(t))]
+    todo = [t for t in tickers if not have_series(t)]
     fast, slow = (len(todo) * s / 3600 for s in SECONDS_PER_TICKER)
     print(f"종목 {len(tickers)}개 중 종가를 새로 받을 종목 {len(todo)}개 → 예상 {fast:.1f}~{slow:.1f}시간")
     if args.plan:
@@ -288,6 +431,18 @@ def main():
           f"못 받은 종목 목록 → {MISSING_CSV}")
     print(f"저장: {PRICES_CSV} ({len(price_rows)}행), {FEATURES_CSV} ({len(df)}행, 라벨 있음 {int(labeled.sum())}행), "
           f"{time.time() - started:.0f}초")
+    if LIVE:
+        if UPDATE_LOG:
+            up = pd.DataFrame(UPDATE_LOG)
+            path = os.path.join(OUT_DIR, UPDATE_CSV)
+            up.to_csv(path, mode="a", header=not os.path.exists(path), index=False, encoding="utf-8-sig")
+            print(f"네이버 캐시 갱신 ({MARKET}): {up['방식'].value_counts().to_dict()} → {path}")
+        info_path = os.path.join(OUT_DIR, "info.json")
+        info = json.load(open(info_path, encoding="utf-8")) if os.path.exists(info_path) else {}
+        info.update({"end_month": END_MONTH, "end_day": END_DAY, "last_trading_day": ends[END_MONTH],
+                     f"monthly_data_{MARKET}": datetime.datetime.now(KST).isoformat(timespec="seconds"),
+                     f"offline_{MARKET}": bool(bt.OFFLINE)})
+        json.dump(info, open(info_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 
 if __name__ == "__main__":

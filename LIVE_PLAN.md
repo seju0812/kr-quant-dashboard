@@ -70,20 +70,66 @@
 
 ## 6. 월말마다 할 일 (순서)
 
-| 순서 | 할 일 | 필요한 것 |
-|---|---|---|
-| 1 | 월말 장 마감 뒤, 그 월말까지의 데이터를 받습니다. 종목 목록·시가총액은 KRX 그날 전종목, 수정종가·거래량은 네이버 일별(코스피·코스닥 전 종목) | KRX 로그인 1번, 네이버 종목당 1번 |
-| 2 | `monthly_data.py`(코스피), `monthly_data.py --market kosdaq`로 `monthly_prices*`, `monthly_features*`를 그 월말까지 만듭니다 | |
-| 3 | `clean_data.py --all`로 `monthly_clean_all.csv`, `clean_share_types_all.csv`, `clean_blank_months_all.csv`를 다시 만듭니다. 사라진 종목이 생기면 `--fetch-vanished`를 씁니다 | KRX 로그인 (필요할 때만) |
-| 4 | `live_score.py --month (전달) --data live_data/(이번 달)`로 전달 예측을 채점하고, `live_score.py --resolve --data live_data/(이번 달)`로 대기 종목을 확인합니다 | 전달 push 시각이 `published.csv`에 있어야 함 |
-| 5 | `live_predict.py --month (이번 달)`: 이번 달 예측과 `live/log.csv` 한 줄. 12월이면 다음 해 모델을 학습해 저장합니다 | |
-| 6 | `live/` 변경분을 커밋하고, 다음 거래일 개장 전에 push합니다. 그 직후 `live_score.py --check-push (이번 달)`로 push 시각을 기록하고, 그 기록도 커밋·push합니다 | GitHub 로그인 |
+실시간 데이터는 모두 `live_data/YYYY-MM/`(git 제외)에만 만듭니다. 연구용 파일(이 폴더의 `monthly_*.csv`, `clean_*.csv`, `krx_cache/`)은 읽기만 하고, 두 데이터 스크립트는 연구용 결과 파일이 이미 있으면 멈춥니다.
 
-**아직 준비 안 된 것 (첫 예측 전에 해야 할 코드 작업, 이번에는 하지 않음)**
-- **기간이 코드에 고정돼 있습니다.** `monthly_data.py`의 `END_MONTH = "202611"`·`END_DAY`, `clean_data.py`의 `END_DAY`입니다. 매달 바꿀 수 있게 인자로 빼야 합니다.
-- **캐시를 매달 처음부터 다시 받게 됩니다.** 네이버 일별 캐시 이름에 끝 날짜가 들어가서(`naverv_코드_20081201_20261130`), 그대로 두면 매달 전 종목(약 3,700개)을 다시 받습니다. 새 달만 덧붙이는 방식으로 바꾸는 것이 좋습니다.
-- **연구용 파일을 덮어쓰게 됩니다.** `clean_data.py --all`은 `monthly_clean_all.csv`를 덮어씁니다. 이 파일은 테스트(`TEST_PLAN.md`) 입력이라 덮어쓰면 안 됩니다.
-  - 실시간용 데이터는 다른 폴더(예: `live_data/YYYY-MM/`)에 만들고, 두 스크립트에 `--data live_data/YYYY-MM`으로 넘깁니다. 두 스크립트는 이미 `--data` 인자를 받습니다.
+| 순서 | 명령 | 하는 일 | 네트워크 |
+|---|---|---|---|
+| 1 | `monthly_data.py --end-month M --last-day D --out live_data/M` | 코스피 월말 종목·시가총액과 네이버 일별(새 달만 이어 받기) → `monthly_prices.csv`, `monthly_features.csv` | KRX 로그인 1번, 네이버 |
+| 2 | 1번에 `--market kosdaq` | 코스닥 같은 것 | KRX 로그인 1번, 네이버 |
+| 3 | `clean_data.py --all --end-month M --out live_data/M` | `monthly_clean_all.csv`, `clean_share_types_all.csv`, `clean_blank_months_all.csv` 등 | 없음 |
+| 3-1 | (3번이 "KRX 원래 종가 캐시가 없는 행"으로 멈출 때만) 3번에 `--fetch-vanished`, 그다음 3번 다시 | 정지 후 사라진 종목의 KRX 원래 종가 | KRX 로그인 1번 |
+| 4 | `live_score.py --month (전달) --data live_data/M`, `live_score.py --resolve --data live_data/M` | 전달 채점, 대기 종목 확인 | 없음 |
+| 5 | `live_predict.py --month M --data live_data/M` | 이번 달 예측과 `live/log.csv`. 12월이면 다음 해 모델 학습·저장 | 없음 |
+| 6 | `git add live/ && git commit`, `git push origin main`, 그다음 `live_score.py --check-push M`, 그 기록 커밋·push | 공개와 push 시각 기록 | GitHub |
+
+- **언제:** 그달 마지막 거래일 20:00(KST) 뒤에 실행합니다. 이보다 이르면 `monthly_data.py`가 KRX 로그인 전에 멈춥니다. 20:00은 넥스트레이드 애프터마켓이 끝나는 시각입니다(네이버 종가가 2026-09부터 통합 종가로 보임, `clean_data.py` 4번 점검).
+- **네이버 이어 받기:** 이전 캐시 끝 달의 전달 1일부터 새로 받아, 겹치는 날짜의 날짜·수정종가·거래량이 이전 캐시와 모두 같으면 새 날짜만 붙입니다.
+  - 하나라도 다르면(분할·병합 등으로 수정주가가 바뀜) 그 종목은 처음부터 다시 받습니다.
+  - 겹치는 기간에 거래가 없고 이번 달 목록에도 없는 종목(오래전 상장폐지)은 받지 않습니다.
+  - 종목별 방식은 `live_data/M/naver_update.csv`에 남습니다.
+- **용량:** 새 캐시는 달마다 약 85MB가 `live_data/M/cache/`에 쌓입니다. 바로 다음 달까지만 필요합니다.
+- **KRX 로그인:** `backtest`를 import하는 순간 `pykrx`가 `.env` 아이디로 로그인합니다. 그래서 1·2번이 각각 1번, 3-1번이 필요할 때 1번입니다. `--offline`이면 아이디를 비워 로그인하지 않습니다.
+
+### 2026-12 (첫 실시간 예측): 12월 30일(수) 실행 순서
+
+마지막 거래일은 **2026-12-30**입니다. 12-31은 연말 휴장이고, 다음 거래일은 **2027-01-04(월)**이며 정규장이 **10:00**에 엽니다.
+`live_score.py`의 마감 계산은 공휴일을 보지 않아 "월말 다음 평일 09:00"인 **12-31 09:00 KST**를 마감으로 씁니다(실제보다 이름). 이 시각 전에 push하면 "늦음"이 붙지 않습니다.
+첫 달이라 4번(채점)은 없습니다.
+
+```bash
+cd ~/kr-fundamental-dashboard
+# 20:00 이후
+.venv/bin/python monthly_data.py --end-month 2026-12 --last-day 20261230 --out live_data/2026-12                  # KRX 로그인 1
+.venv/bin/python monthly_data.py --end-month 2026-12 --last-day 20261230 --out live_data/2026-12 --market kosdaq   # KRX 로그인 2
+.venv/bin/python clean_data.py --all --end-month 2026-12 --out live_data/2026-12
+#   (멈추면) .venv/bin/python clean_data.py --all --end-month 2026-12 --out live_data/2026-12 --fetch-vanished  → 위 줄 다시
+.venv/bin/python live_predict.py --month 2026-12 --data live_data/2026-12    # 2027 모델 학습·저장 + live/예측_2026-12.csv
+git add live/ && git commit -m "실시간 예측 2026-12"
+git push origin main                                                          # 12-31 09:00 전
+.venv/bin/python live_score.py --check-push 2026-12
+git add live/published.csv && git commit -m "2026-12 push 시각 기록" && git push origin main
+```
+
+**예상 시간** (추정. 네트워크 단계는 리허설에서 재지 못했습니다)
+
+| 단계 | 시간 | 근거 |
+|---|---|---|
+| KRX (시장마다 시가총액·종목 이름 각 1번) | 1분 안팎 | 호출 4번 |
+| 네이버 이어 받기 | 약 25~50분 | 2026-11 시뮬레이션에서 요청이 필요한 종목 2,804개(나머지 907개는 받지 않음), 종목당 0.5~1초 가정(쉬는 시간 0.3초 포함). 수정주가가 바뀐 종목은 전체를 다시 받아 종목당 1~3초 더 |
+| 나머지 계산 | 약 2~5분 | 리허설 실측: `monthly_data` 코스피 7초·코스닥 10초, `clean_data` 37초. 2027 모델 학습은 2026-10 검증의 1년치 학습이 약 11초 |
+| 합계 | **약 30분~1시간** | 20:00 시작이면 21:00 무렵. 마감(12-31 09:00)까지 12시간 여유 |
+
+**KRX 로그인이 실패하면**
+1. **다시 시도하지 않습니다.** 프로그램은 `중단: KRX에서 … 받지 못했습니다`로 멈추고, 네이버 단계에는 들어가지 않습니다(KRX 단계가 먼저). 아이디·비밀번호·쿠키는 출력하지 않습니다.
+2. 브라우저에서 data.krx.co.kr 로그인이 되는지 사람이 직접 확인합니다. 계정 잠김·비밀번호 만료·사이트 점검 안내가 있는지 봅니다.
+3. 브라우저 로그인이 되면 **같은 명령을 한 번만** 다시 실행합니다. 이미 받은 캐시(`live_data/2026-12/cache/`)는 다시 받지 않습니다.
+   - 코스피가 성공하고 코스닥에서 실패했으면 코스닥 명령만 다시 실행합니다.
+4. 그래도 안 되면 그날은 멈춥니다.
+   - **12-31 09:00 전에 되면** 정상 공개입니다.
+   - **그 뒤 2027-01-04 10:00 개장 전에 되면** 공개하되 `published.csv`에 "늦음"이 붙습니다.
+   - **개장 뒤에도 안 되면** 2026-12는 빈 달로 남기고 소급해 만들지 않습니다(3절).
+   - 시가총액 없이 다른 자료로 대신하는 등의 규칙 변경은 하지 않습니다.
+5. 네이버 단계에서 일부 종목이 실패하면(3번 시도 후) `monthly_missing.csv`에 남습니다. 같은 명령을 다시 실행하면 받은 종목은 건너뛰고 못 받은 종목만 다시 받습니다. 네이버는 로그인이 없어 횟수 제한 규칙과 상관없습니다.
 
 ## 7. 한계
 

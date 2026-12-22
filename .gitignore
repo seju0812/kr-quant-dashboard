@@ -29,3 +29,5 @@ krx_cache/
 !public_data/*.csv
 # 실시간 예측 기록 (LIVE_PLAN.md): 종목코드·종목명·점수 등급·보유 여부만, 가격·시가총액 없음
 !live/*.csv
+# 실시간용 데이터 (원본 시세·캐시, live_data/YYYY-MM/): 올리지 않음
+live_data/
