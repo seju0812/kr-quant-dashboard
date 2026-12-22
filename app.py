@@ -12,6 +12,7 @@ import math
 import os
 import re
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -28,6 +29,17 @@ YEARLY = {  # 전략 이름: (파일, 열)
     "예금": ("backtest_yearly.csv", "예금(%)"),
 }
 DEFAULT_SHOWN = ["value (저PBR+고ROE)", "후보 전체", "KOSPI", "예금"]
+COLORS = {  # 전략을 골라도 색이 바뀌지 않게 고정
+    "value (저PBR+고ROE)": "#d62728",   # 빨강
+    "value 시총가중": "#ff7f0e",         # 주황
+    "value 부채필터(200%)": "#9467bd",   # 보라
+    "momentum": "#2ca02c",               # 초록
+    "value_mom": "#e377c2",              # 분홍
+    "후보 전체": "#1f77b4",              # 파랑
+    "KOSPI": "#333333",                  # 진한 회색
+    "예금": "#b5b5b5",                   # 연한 회색 (점선)
+}
+DASHES = {"예금": [5, 4]}
 
 PBR_HELP = "PBR(주가순자산비율) = 주가 ÷ 주당 순자산. 1보다 낮으면 회사 장부상 순자산보다 싸게 거래된다는 뜻입니다."
 ROE_HELP = "ROE(자기자본이익률) = 순이익 ÷ 자기자본. 주주 돈으로 1년에 몇 %를 벌었는지입니다. 순위는 최근 3년 평균으로 매깁니다."
@@ -115,6 +127,32 @@ def cumulative(table):
     return (pd.concat([start, growth], ignore_index=True) - 1) * 100
 
 
+def cumulative_chart(cum, years, dates):
+    """연도 가로축, 전략마다 고정 색, 점에 마우스를 올리면 날짜·누적 수익률, 선 끝에 이름과 최종 수익률."""
+    long = cum.assign(연도=years, 날짜=dates).melt(id_vars=["연도", "날짜"], var_name="전략", value_name="누적(%)")
+    last = long[long["연도"] == years[-1]].sort_values("누적(%)").copy()
+    span = max(long["누적(%)"].max() - long["누적(%)"].min(), 1.0)
+    gap, ys = span * 0.045, []          # 끝 글자가 겹치지 않게 최소 간격만큼 위로 민다
+    for v in last["누적(%)"]:
+        ys.append(v if not ys else max(v, ys[-1] + gap))
+    last["글자 위치"] = ys
+    last["글자"] = [f"{n} {v:+.1f}%" for n, v in zip(last["전략"], last["누적(%)"])]
+    domain = list(YEARLY)
+    color = alt.Color("전략:N", scale=alt.Scale(domain=domain, range=[COLORS[k] for k in domain]), legend=None)
+    dash = alt.StrokeDash("전략:N", scale=alt.Scale(domain=domain, range=[DASHES.get(k, [1, 0]) for k in domain]),
+                          legend=None)
+    x = alt.X("연도:Q", title=None, scale=alt.Scale(domain=[years[0], years[-1] + (years[-1] - years[0]) * 0.35]),
+              axis=alt.Axis(format="d", values=years, grid=False))
+    lines = alt.Chart(long).mark_line(point=alt.OverlayMarkDef(size=45, filled=True)).encode(
+        x=x, y=alt.Y("누적(%):Q", title="누적 수익률 (%)"), color=color, strokeDash=dash,
+        tooltip=[alt.Tooltip("전략:N"), alt.Tooltip("날짜:N", title="기준일"),
+                 alt.Tooltip("누적(%):Q", title="누적 수익률(%)", format="+.1f")])
+    labels = alt.Chart(last).mark_text(align="left", dx=8, fontSize=12, fontWeight="bold").encode(
+        x=x, y=alt.Y("글자 위치:Q"), text="글자:N", color=color)
+    zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#dddddd").encode(y="y:Q")
+    return (zero + lines + labels).properties(height=430)
+
+
 def main():
     st.set_page_config(page_title="코스피 가치투자 대시보드", layout="wide")
     st.title("코스피 가치투자 대시보드")
@@ -164,22 +202,29 @@ def main():
         st.caption(f"매년 12월 첫 거래일에 사서 1년 보유 ({table.index[0]} → {ends.iloc[-1]}, 기준일 {len(table)}개). "
                    "동일 비중(시총가중 제외), 전략·후보는 매수·매도 비용 0.3%씩 뺀 값, 배당 미포함.")
         chosen = st.multiselect("보고 싶은 전략", list(YEARLY), default=DEFAULT_SHOWN)
-        if chosen:
-            cum = cumulative(table[chosen])
-            cum.index = pd.to_datetime([table.index[0]] + list(ends.values))
-            cum.index.name = "날짜"
-            st.subheader("10년 누적 수익률 (%)")
-            st.line_chart(cum)
+        years = [int(table.index[0][:4])] + [int(e[:4]) for e in ends.values]   # 점마다 연도 (2016~2026)
+        assert len(set(years)) == len(years)
+        start, end = st.slider("기간 (시작 연도 ~ 끝 연도)", years[0], years[-1], (years[0], years[-1]))
+        if start >= end:
+            st.warning("끝 연도를 시작 연도보다 뒤로 골라 주세요.")
+        elif chosen:
+            i0, i1 = years.index(start), years.index(end)   # 기준일 i0 ~ i1-1 의 1년 수익률을 잇는다
+            period = table[chosen].iloc[i0:i1]
+            dates = ([table.index[0]] + list(ends.values))[i0:i1 + 1]
+            cum = cumulative(period)
+            st.subheader(f"누적 수익률 (%), {dates[0]} → {dates[-1]}")
+            st.altair_chart(cumulative_chart(cum, years[i0:i1 + 1], dates), width="stretch")
             total = cum.iloc[-1]
-            annual = ((1 + total / 100) ** (1 / len(table)) - 1) * 100
-            st.dataframe(pd.DataFrame({"10년 누적(%)": total.round(1), "연평균(%)": annual.round(2)}).T,
-                         width="stretch")
+            annual = ((1 + total / 100) ** (1 / len(period)) - 1) * 100
+            st.dataframe(pd.DataFrame({f"{start}→{end} 누적(%)": total.round(1),
+                                       f"연평균(%, {len(period)}년)": annual.round(2)}).T, width="stretch")
             st.subheader("연도별 수익률 (%)")
-            yearly = table[chosen].copy()
-            yearly.index = [f"{b} → {e}" for b, e in zip(table.index, ends.values)]
+            yearly = period.copy()
+            yearly.index = [f"{b} → {e}" for b, e in zip(period.index, ends.values[i0:i1])]
             yearly.index.name = "기준일 → 종료일"
             st.dataframe(yearly.round(2), width="stretch")
         st.subheader("결론: 저PBR+고ROE는 10년간 시장을 이기지 못했다")
+        st.caption(f"아래 숫자는 위에서 고른 기간과 상관없이 전체 10년({table.index[0]} → {ends.iloc[-1]}) 기준입니다.")
         st.markdown(
             "- **결과:** value 전략 10년 누적 23.7%(연 2.1%)로 KOSPI 170.4%(연 10.5%)에 크게 뒤졌고, "
             "같은 후보 전체를 동일 비중으로 산 38.7%보다도 낮았습니다. KOSPI를 이긴 해는 10년 중 2년입니다.\n"
