@@ -16,8 +16,12 @@ monthly_clean.csv (학습용, 원본은 그대로):
     (주식수 |ln|>0.3, 시총 |ln|<0.3, 네이버 수익률 = KRX 원래 종가 수익률), 주식수 그대로인데 시총과 어긋나고
     앞뒤 2개월에 주식수 변화도 없는 달. 앞뒤 2개월 안에 주식수 변화가 있으면 유지하고 flag_share_change_kept로 표시만
   - 그 월말에 거래정지(네이버 거래량 0, 또는 그날 행 없음)인 종목은 그 달 매수 후보가 아니라서 뺀다
-  - 빈칸 달이 ret_1~12(이번 달 포함 12개월, mom_12_1은 그 부분집합)나 다음 달 정답에 들어가는 행은 뺀다
-  - 라벨 없는 행(마지막 달 등)은 뺀다
+  - 빈칸 달이 ret_1~12(이번 달 포함 12개월, mom_12_1은 그 부분집합)에 들어가는 행은 뺀다
+  - 정답 next_ret: 월말 종가에 사서, 다음 월말부터 처음으로 거래(거래량>0)가 있는 월말 종가에 판 수익률.
+    그 전에 상장폐지되면 마지막 거래일 종가(정리매매 포함). 판 날짜는 exit_date.
+    정지 후 한 번도 거래 없이 사라진 경우(합병·이전상장 추정)는 0%로 두고 clean_vanished.csv에 목록.
+    2026-11까지 정지 중(결과 모름), 보유 기간에 빈칸 달이 낀 행, 마지막 달은 뺀다
+  - 과거 12개월 특징이 다 있는 행만 남긴다
   - next_decile: 남은 종목끼리 매달 다시 계산
   - next_suspended: 다음 월말에 정지(또는 네이버 행 없음, 상장폐지 포함) → 미래 정보라 표시만, 모델 입력 금지
 
@@ -49,12 +53,16 @@ OUT_EXTREMES = "clean_extremes.csv"
 OUT_MISMATCH = "clean_cap_mismatch.csv"
 OUT_KRX_NAVER = "clean_krx_vs_naver.csv"
 OUT_BLANKS = "clean_blank_months.csv"
-OUT_DELISTED = "clean_delisted.csv"
+OUT_VANISHED = "clean_vanished.csv"
+EXIT_NEXT, EXIT_RESUMED = "다음 월말에 거래", "정지 뒤 나중 월말에 거래 재개"
+EXIT_DELISTED, EXIT_VANISHED = "그 전에 상장폐지 (마지막 거래일)", "정지 후 거래 없이 사라짐"
+EXIT_UNKNOWN, EXIT_LAST = "2026-11까지 정지 (결과 모름)", "마지막 달 (다음 월말 없음)"
+EXIT_KINDS = [EXIT_NEXT, EXIT_RESUMED, EXIT_DELISTED, EXIT_VANISHED, EXIT_UNKNOWN, EXIT_LAST]
 FEATURES_CSV = "monthly_features.csv"
 CLEAN_CSV = "monthly_clean.csv"
 LOOKBACK = 12
 FEATURE_COLUMNS = [f"ret_{k}" for k in range(1, LOOKBACK + 1)] + ["mom_12_1"]
-LABEL_COLUMNS = ["next_ret", "next_decile", "next_delisted"]          # 정답 (모델 입력 금지)
+LABEL_COLUMNS = ["next_ret", "next_decile", "next_delisted", "exit_date"]  # 정답 (모델 입력 금지)
 MARK_COLUMNS = ["next_suspended", "flag_share_change_kept"]            # 표시만 (모델 입력 금지, next_suspended는 미래 정보)
 
 PREF_SUFFIX = re.compile(r"(우|우B|우C|\d우|\d우B|\(\d우B\)|우\(전환\)|\(전환\))$")
@@ -300,34 +308,6 @@ def suspended_at(daily, days):  # noqa: D401
     return {d: (vol[d] == 0 if d in vol else None) for d in days}
 
 
-def delisting_check(feats, daily_by_code, months):
-    """7) 상장폐지(next_delisted=1) 행의 마지막 수익률이 정리매매 가격까지 반영했는지.
-
-    네이버 일별에서 마지막 행 앞 거래량 0 구간(정지) 뒤에 거래량 있는 날이 이어지면 정리매매가 있었던 것.
-    """
-    rows = []
-    for t, m, r in feats.loc[feats["next_delisted"] == 1, ["종목코드", "월말", "next_ret"]].itertuples(index=False):
-        daily = daily_by_code[t]
-        nxt = months[months.index(m) + 1]
-        upto = [x for x in daily if x[0] <= nxt.replace("-", "")]
-        last_trade = max((x[0] for x in upto if x[2] > 0), default="")
-        tail = upto[-40:]
-        zero_then_trade = any(v == 0 for _, _, v in tail[:-1]) and tail[-1][2] > 0
-        stop_idx = max((i for i, x in enumerate(tail) if x[2] == 0), default=None)
-        after_stop = len(tail) - 1 - stop_idx if stop_idx is not None else 0
-        if upto and upto[-1][2] > 0 and zero_then_trade:
-            kind = "정지 후 거래 재개 뒤 끝남 (정리매매 반영)"
-        elif upto and upto[-1][2] > 0:
-            kind = "정지 없이 마지막 날까지 거래 (정리매매 없이 바로 폐지·이전, 또는 정지 없는 정리매매)"
-        else:
-            kind = "정지(거래량 0)인 채 끝남 (정리매매 가격 없음: 합병·이전 등이거나 네이버 누락)"
-        later = [x for x in daily if x[0] > nxt.replace("-", "")]
-        rows.append({"종목코드": t, "월말": m, "다음 월말": nxt, "next_ret": r, "판정": kind,
-                     "마지막 행": upto[-1][0] if upto else "", "마지막 거래일(거래량>0)": last_trade,
-                     "정지 뒤 거래일 수": after_stop, "다음 월말 뒤에도 네이버 행 있음": len(later)})
-    return pd.DataFrame(rows)
-
-
 def build(months, types, ext, mis):
     """monthly_clean.csv 만들기 (원본 CSV는 읽기만)."""
     print("=" * 70, "\nmonthly_clean.csv 만들기")
@@ -402,25 +382,48 @@ def build(months, types, ext, mis):
     df = df[~is_susp]
     steps.append((f"6) 월말 거래정지 제외 (그중 그날 네이버 행 자체가 없는 경우 {no_row_rows}행)", len(df)))
 
-    # 7) 상장폐지 마지막 수익률
-    dl = delisting_check(df, daily_by_code, months)
-    dl.to_csv(OUT_DELISTED, index=False, encoding="utf-8-sig")
-
-    # 8) 빈칸 달이 특징(ret_1~12 = 이번 달 포함 12개월, mom_12_1은 그 부분집합)이나 정답(다음 달)에 들어가는 행
+    # 8) 빈칸 달이 과거 12개월 특징(ret_1~12 = 이번 달 포함 12개월, mom_12_1은 그 부분집합)에 들어가는 행
     def past_blank(t, m):
         i = idx[m]
         return any((t, months[i - k]) in blank for k in range(LOOKBACK) if i - k >= 0)
-    def next_blank(t, m):
-        i = idx[m]
-        return i + 1 < len(months) and (t, months[i + 1]) in blank
     pb = pd.Series([past_blank(t, m) for t, m in zip(df["종목코드"], df["월말"])], index=df.index)
     df = df[~pb]
     steps.append(("8) 과거 12개월(ret_1~12, mom_12_1)에 빈칸 달 포함", len(df)))
-    nb = pd.Series([next_blank(t, m) for t, m in zip(df["종목코드"], df["월말"])], index=df.index)
-    df = df[~nb]
-    steps.append(("8) 다음 달 정답이 빈칸 달", len(df)))
-    df = df[df["next_ret"].notna()]
-    steps.append(("라벨 없음 (마지막 달 2026-11, 다음 달 목록에서 빠지고 거래도 없음)", len(df)))
+
+    # 정답 다시: 다음 월말부터 처음으로 거래가 있는 월말 종가에 판다. 그 전에 상장폐지되면 마지막 거래일 종가
+    month_pos = {m[:7]: i for i, m in enumerate(months)}
+    info = {t: ({d: (c, v) for d, c, v in daily_by_code[t]}, daily_by_code[t][-1][0],
+                [(d, c) for d, c, v in daily_by_code[t] if v > 0]) for t in df["종목코드"].unique()}
+    exits = [exit_for(info[t], idx[m], months, month_pos) for t, m in zip(df["종목코드"], df["월말"])]
+    df["hold_end"] = [e[3] for e in exits]
+    df["exit_kind"] = [e[0] for e in exits]
+    df["exit_date"] = [e[1] for e in exits]
+    entry = [info[t][0][m.replace("-", "")][0] for t, m in zip(df["종목코드"], df["월말"])]
+    df["entry_close"] = entry
+    df["next_ret"] = [round(e[2] / p - 1, 6) if e[2] else float("nan") for e, p in zip(exits, entry)]
+    hold_blank = pd.Series([any((t, months[j]) in blank for j in range(idx[m] + 1, e[3] + 1))
+                            for t, m, e in zip(df["종목코드"], df["월말"], exits)], index=df.index)
+    kinds = df["exit_kind"].value_counts()
+    print("\n정답 판정 (8단계 뒤 행 기준):")
+    for k in EXIT_KINDS:
+        print(f"  {k}: {int(kinds.get(k, 0)):,}행")
+
+    vanished = df[df["exit_kind"] == EXIT_VANISHED]
+    names = dict(zip(types["종목코드"], types["이름"]))
+    van = vanished[["종목코드", "월말", "exit_date", "next_delisted"]].copy()
+    van.insert(1, "이름", van["종목코드"].map(names))
+    van["네이버 마지막 행"] = [bt_dash(daily_by_code[t][-1][0]) for t in van["종목코드"]]
+    van["정지 시작(마지막 거래 다음 날)"] = [next_row_date(daily_by_code[t], e) for t, e in zip(van["종목코드"], van["exit_date"])]
+    van.to_csv(OUT_VANISHED, index=False, encoding="utf-8-sig")
+
+    df = df[df["exit_kind"] != EXIT_UNKNOWN]
+    steps.append(("1) 2026-11까지 정지 중이라 결과 모름", len(df)))
+    df = df[~hold_blank.reindex(df.index)]
+    steps.append(("1) 보유 기간에 빈칸 달(수정 누락 등)", len(df)))
+    df = df[df["exit_kind"] != EXIT_LAST]
+    steps.append(("라벨 없음 (마지막 달 2026-11)", len(df)))
+    df = df[df[FEATURE_COLUMNS].notna().all(axis=1)]
+    steps.append(("2) 과거 12개월 특징이 다 있는 행만", len(df)))
 
     df["flag_share_change_kept"] = [int(any((t, months[idx[m] - k]) in kept for k in range(-1, LOOKBACK) if 0 <= idx[m] - k < len(months)))
                                     for t, m in zip(df["종목코드"], df["월말"])]
@@ -429,6 +432,7 @@ def build(months, types, ext, mis):
     ranks = df.groupby("월말")["next_ret"].rank(method="first")
     sizes = df.groupby("월말")["next_ret"].transform("size")
     df["next_decile"] = ((ranks - 1) * 10 // sizes + 1).astype(int)
+    checked = df.copy()
     df = df[["월말", "종목코드"] + FEATURE_COLUMNS + LABEL_COLUMNS + MARK_COLUMNS]
     df.to_csv(CLEAN_CSV, index=False, encoding="utf-8-sig")
 
@@ -441,39 +445,80 @@ def build(months, types, ext, mis):
     print(f"\n최종 {len(df):,}행, 종목 {df['종목코드'].nunique()}개, 월 {len(per_month)}개 ({per_month.index[0]} ~ {per_month.index[-1]})")
     print("월별 종목 수 (연도별 최소/평균/최대):")
     print(per_month.groupby(per_month.index.str[:4]).agg(["min", "mean", "max"]).round(0).astype(int).T.to_string())
-    print(f"특징 12개 다 있는 행 {int(df[FEATURE_COLUMNS].notna().all(axis=1).sum()):,}, "
-          f"다음 달 정지 표시(next_suspended=1) {int((df['next_suspended'] == 1).sum())}, "
-          f"주식수 변화로 유지한 달 포함 표시 {int(df['flag_share_change_kept'].sum())}, "
-          f"다음 달 상장폐지(next_delisted=1) {int((df['next_delisted'] == 1).sum())}")
+    k = checked.groupby("exit_kind")["next_ret"].agg(["size", "mean", "median"])
+    k["mean"], k["median"] = (k["mean"] * 100).round(1), (k["median"] * 100).round(1)
+    print("최종 행의 정답 종류:")
+    print(k.rename(columns={"size": "행", "mean": "평균(%)", "median": "중앙(%)"}).to_string())
+    print(f"표시: next_suspended=1 {int((df['next_suspended'] == 1).sum())}, flag_share_change_kept=1 {int(df['flag_share_change_kept'].sum())}, "
+          f"next_delisted=1 {int((df['next_delisted'] == 1).sum())}")
+    print(f"\n정지 후 한 번도 거래 없이 사라진 경우 {len(van)}행 ({van['종목코드'].nunique()}종목) → {OUT_VANISHED} (수익률 0%로 남겨 둠)")
+    print(van.to_string(index=False))
 
-    print("\n7) 상장폐지 행의 마지막 수익률 (6단계 뒤 남은 행 기준, → " + OUT_DELISTED + ")")
-    g = dl.groupby("판정")["next_ret"].agg(["size", "mean", "median"])
-    g["mean"], g["median"] = (g["mean"] * 100).round(1), (g["median"] * 100).round(1)
-    print(g.rename(columns={"size": "건수", "mean": "평균(%)", "median": "중앙(%)"}).to_string())
-    print(f"  다음 월말 뒤에도 네이버 일별 행이 있는 경우 {int((dl['다음 월말 뒤에도 네이버 행 있음'] > 0).sum())}건")
-
-    verify(df, feats, blank, susp, months, idx, common)
+    verify(checked, feats, prices, blank, susp, months, idx, common)
 
 
-def verify(df, feats, blank, susp, months, idx, common):
+def bt_dash(day):
+    return f"{day[:4]}-{day[4:6]}-{day[6:]}"
+
+
+def next_row_date(daily, exit_dash):
+    day = exit_dash.replace("-", "")
+    later = [d for d, _, _ in daily if d > day]
+    return bt_dash(later[0]) if later else ""
+
+
+def exit_for(info, i, months, month_pos):
+    """i번째 월말에 산 행의 (종류, 판 날짜, 판 가격, 보유 마지막 달 번호).
+
+    다음 월말부터 차례로 보며 그 월말에 거래(거래량>0)가 있으면 그 종가에 판다.
+    그 월말이 네이버 일별의 마지막 날보다 뒤면 그 사이 상장폐지 → 마지막 거래일(거래량>0) 종가.
+    """
+    vol, last_day, trades = info   # {날짜: (종가, 거래량)}, 네이버 마지막 날, 거래량>0인 [(날짜, 종가)]
+    if i + 1 >= len(months):
+        return EXIT_LAST, "", None, i
+    for j in range(i + 1, len(months)):
+        e = months[j].replace("-", "")
+        if e > last_day:   # 이 월말 전에 사라짐
+            d, c = trades[-1]
+            end_pos = month_pos[bt_dash(last_day)[:7]]
+            kind = EXIT_VANISHED if d <= months[i].replace("-", "") else EXIT_DELISTED
+            return kind, bt_dash(d), c, end_pos
+        if e in vol and vol[e][1] > 0:
+            return (EXIT_NEXT if j == i + 1 else EXIT_RESUMED), months[j], vol[e][0], j
+    return EXIT_UNKNOWN, "", None, len(months) - 1
+
+
+def verify(df, feats, prices, blank, susp, months, idx, common):
     """검증: 통과 못 하면 AssertionError."""
     orig = feats.set_index(["월말", "종목코드"])
     sub = orig.loc[list(zip(df["월말"], df["종목코드"]))]
-    for c in FEATURE_COLUMNS + ["next_ret", "next_delisted"]:
+    for c in FEATURE_COLUMNS + ["next_delisted"]:
         a, b = df[c].to_numpy(dtype=float), sub[c].to_numpy(dtype=float)
         assert ((a == b) | (pd.isna(a) & pd.isna(b))).all(), f"{c}: 원본 값과 다름"
+    px = prices.set_index(["월말", "종목코드"])["수정종가"]
+    assert (abs(df["entry_close"].to_numpy() - px.loc[list(zip(df["월말"], df["종목코드"]))].to_numpy()) < 1e-9).all(), "산 가격이 월말 종가와 다름"
+    same = (df["exit_kind"] == EXIT_NEXT).to_numpy() & (df["next_delisted"] == 0).to_numpy()
+    assert (abs(df["next_ret"].to_numpy()[same] - sub["next_ret"].to_numpy(dtype=float)[same]) < 1e-6).all(), "다음 월말 거래 행의 정답이 원본과 다름"
+    assert df[FEATURE_COLUMNS].notna().all().all(), "특징 빈 값"
     assert set(df["종목코드"]) <= common, "보통주 아닌 종목"
-    for t, m in zip(df["종목코드"], df["월말"]):
+    for t, m, kind, ex, end in zip(df["종목코드"], df["월말"], df["exit_kind"], df["exit_date"], df["hold_end"]):
         i = idx[m]
         assert not susp[(t, m)], "월말 정지 행"
         assert not any((t, months[i - k]) in blank for k in range(LOOKBACK) if i - k >= 0), "특징에 빈칸 달"
-        assert not (i + 1 < len(months) and (t, months[i + 1]) in blank), "정답에 빈칸 달"
+        assert kind not in (EXIT_UNKNOWN, EXIT_LAST)
+        assert (ex > m) if kind != EXIT_VANISHED else (ex <= m), "판 날짜 순서"
+        if kind == EXIT_NEXT:
+            assert ex == months[i + 1]
+        assert end >= (i if kind == EXIT_VANISHED else i + 1), "보유 마지막 달"
+        assert kind in (EXIT_DELISTED, EXIT_VANISHED) or months[end] == ex, "판 월말"
+        assert not any((t, months[j]) in blank for j in range(i + 1, end + 1)), "보유 기간에 빈칸 달"
     spread = df.groupby("월말")["next_decile"].value_counts().unstack().fillna(0)
     assert (spread.max(axis=1) - spread.min(axis=1)).max() <= 1, "10분위 개수 불균형"
     assert set(df["next_decile"]) == set(range(1, 11))
     assert not set(FEATURE_COLUMNS) & set(LABEL_COLUMNS + MARK_COLUMNS), "특징에 라벨·표시 열"
     assert df["next_ret"].notna().all() and not df.duplicated(["월말", "종목코드"]).any()
-    print("\n검증 통과: 원본 값 그대로, 보통주만, 월말 정지 없음, 특징·정답에 빈칸 달 없음, 10분위 고르게(월별 차이 ≤1), 특징에 라벨 없음")
+    print(f"\n검증 통과 ({len(df):,}행): 특징 원본 그대로·빈 값 없음, 산 가격 = 월말 종가, 다음 월말 거래 행 정답 = 원본, 보통주만, "
+          "월말 정지 없음, 특징·보유 기간에 빈칸 달 없음, 판 날짜 순서, 10분위 고르게(월별 차이 ≤1), 특징에 라벨 없음")
 
 
 if __name__ == "__main__":
