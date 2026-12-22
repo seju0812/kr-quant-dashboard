@@ -40,7 +40,7 @@ COLORS = {  # 전략을 골라도 색이 바뀌지 않게 고정
     "momentum": "#2ca02c",               # 초록
     "value_mom": "#e377c2",              # 분홍
     "후보 전체": "#1f77b4",              # 파랑
-    "KOSPI": "#333333",                  # 진한 회색
+    "KOSPI": "#b8860b",                  # 진한 금색 (밝은·어두운 화면 모두 대비 3 이상, 다른 선과 구분)
     "예금": "#b5b5b5",                   # 연한 회색 (점선)
 }
 DASHES = {"예금": [5, 4]}
@@ -217,6 +217,50 @@ DM_LIMITS = """
 """
 
 
+DATA_START = "2010-01"       # monthly_clean_all.csv 첫 월말
+LAST_PRED_MONTH = "2026-10"  # 마지막 예측 월말 (2026-11은 다음 달 정답이 없음)
+SPLIT_COLORS = {"학습": "#4c78a8", "조기 종료": "#f58518", "예측 (개발)": DM_COLORS[DEV], "예측 (미개봉 테스트)": DM_COLORS[TEST]}
+VALIDATION_GUARDS = """
+- **하이퍼파라미터를 고르지 않았습니다.** 입력 16개는 Deep Momentum 논문(45개국 버전) 설정 그대로이고, XGBoost는 기본값(깊이 6, 학습률 0.3 등)에 시드 42만 지정했습니다. 한 가지 설정만 돌렸습니다.
+- **조기 종료:** 해마다 학습 구간 바로 다음 12개월(조기 종료 구간)의 mlogloss가 50번 연속 나아지지 않으면 나무를 그만 늘립니다(최대 3,000). 예측 구간은 쓰지 않습니다.
+- **테스트 계획을 먼저 적었습니다.** 모델, 주 가설, 판정 기준(t ≥ 2 재현됨 / 평균 > 0 결론 보류 / 평균 ≤ 0 실패)을 결과를 보기 전에 `TEST_PLAN.md`로 커밋했고, 테스트용 코드도 실행 전에 커밋했습니다.
+- **테스트는 한 번만 실행했습니다.** 2026-12-22에 한 번 돌렸고, 결과를 본 뒤 설정·입력·기간·비용·판정 기준을 바꾸지 않았습니다(`test_dm_run.log`).
+- **한계:** 개발 구간(2014–2020)은 여러 번 봤습니다. 코스피만 → 코스피+코스닥 합본 순서로 실험한 뒤 계획을 정해서, 합본을 고른 것 자체가 개발 구간 결과의 영향을 받았습니다.
+"""
+
+
+def walk_forward_windows():
+    """예측 연도별 학습·조기 종료·예측 구간 (walkforward.windows와 같은 나누기, 월 단위).
+
+    연도 Y: 학습 = 첫 월말 ~ (Y−2)-11, 조기 종료 = (Y−2)-12 ~ (Y−1)-11, 예측 = (Y−1)-12 ~ Y-11 (2026은 10월까지)."""
+    rows = []
+    for y in range(2014, 2027):
+        pred = "예측 (개발)" if y <= 2020 else "예측 (미개봉 테스트)"
+        for part, a, b in (("학습", DATA_START, f"{y - 2}-11"), ("조기 종료", f"{y - 2}-12", f"{y - 1}-11"),
+                           (pred, f"{y - 1}-12", min(f"{y}-11", LAST_PRED_MONTH))):
+            end = pd.Period(b, "M") + 1   # 막대는 끝 달을 포함하도록 다음 달 1일까지
+            rows.append({"예측 연도": f"{y} ({'개발' if y <= 2020 else '테스트'})", "구간": part,
+                         "시작": pd.Period(a, "M").to_timestamp(), "끝": end.to_timestamp(),
+                         "기간": f"{a} ~ {b}".replace("~", "–")})
+    return pd.DataFrame(rows)
+
+
+def validation_chart():
+    w = walk_forward_windows()
+    order = list(dict.fromkeys(w["예측 연도"]))
+    y = alt.Y("예측 연도:N", sort=order, title=None, axis=alt.Axis(labelLimit=200))
+    bars = alt.Chart(w).mark_bar(height=14).encode(
+        x=alt.X("시작:T", title=None, axis=alt.Axis(format="%Y", tickCount="year")), x2="끝:T", y=y,
+        color=alt.Color("구간:N", scale=alt.Scale(domain=list(SPLIT_COLORS), range=list(SPLIT_COLORS.values())),
+                        legend=alt.Legend(orient="top", title=None)),
+        tooltip=["예측 연도", "구간", "기간"])
+    border = pd.DataFrame({"x": [pd.Timestamp("2020-12-01")], "글자": ["미개봉 테스트 시작 (월말 2020-12) →"]})
+    rule = alt.Chart(border).mark_rule(color="#808080", strokeWidth=2, strokeDash=[5, 3]).encode(x="x:T")
+    label = alt.Chart(border).mark_text(align="left", dx=6, dy=-178, fontSize=12, fontWeight="bold",
+                                        color="#808080").encode(x="x:T", text="글자:N")
+    return (bars + rule + label).properties(height=380)
+
+
 def t_value(x):
     """walkforward.t_value와 같은 식: 평균 ÷ (표준편차 ÷ √n)."""
     x = pd.Series(x).dropna()
@@ -254,6 +298,20 @@ def dm_tab():
         c2.metric("t값", f"{tm:.2f}", help="2 이상이면 재현됨으로 보기로 미리 정했습니다.")
         c3.metric("기간", f"{len(x)}개월", help=f"월말 {x.index.min()[:7]} – {x.index.max()[:7]}")
         st.caption("미리 정한 계획(`TEST_PLAN.md`)대로 설정을 고정하고 테스트 기간을 한 번만 실행했습니다.")
+
+    # 1-1. 어떻게 검증했나
+    st.subheader("어떻게 검증했나")
+    st.markdown("**Expanding walk-forward** (rolling 아님): 예측 연도마다 다시 학습하고, 학습 구간은 첫 월말(2010-01)부터 "
+                "시작해 해마다 1년씩 늘어납니다. 학습 → 조기 종료(12개월) → 예측(12개월, 2026년은 11개월) 순서라 예측 구간의 정답은 학습에 쓰지 않습니다. "
+                "구간 경계를 넘는 정답(다음 달 수익률)이 있는 행은 각 구간에서 뺐습니다.")
+    st.altair_chart(validation_chart(), width="stretch")
+    st.caption("개발(예측 연도 2014–2020, 84개월)은 설정을 정하며 본 구간, 미개봉 테스트(2021–2026, 71개월)는 설정을 고정한 뒤 "
+               "한 번만 연 구간입니다. 2022년 이후 테스트 연도의 학습·조기 종료에는 앞선 테스트 연도가 들어가는데, "
+               "실제로 매년 다시 학습하는 상황과 같습니다.")
+    st.markdown("**과적합을 막은 방법**" + VALIDATION_GUARDS)
+    n_t = months[test]["같은 크기 대비"] - DM_BASE_COST * months[test]["회전"]
+    st.markdown(f"**실전에 쓸 수 있나?** 아직 아닙니다. 테스트 구간 같은 크기 대비 초과수익은 비용(매수·매도 각 {DM_BASE_COST:.1%})을 빼면 "
+                f"월 {n_t.mean() * 100:+.2f}%p(t {t_value(n_t):.2f})로 0과 구분되지 않습니다.")
 
     # 2. 점수 10등급별 다음 달 평균 수익률
     st.subheader("점수 10등급별 다음 달 평균 수익률 (%)")
@@ -378,6 +436,7 @@ def main():
             screening_fallback()
 
     with tab2:
+        st.info("고정 규칙을 2016–2026 전체 기간에 적용한 결과이며 IS/OOS를 나누지 않았고, 같은 기간에서 여러 규칙을 비교했습니다.")
         table, ends = yearly_returns()
         st.caption(f"매년 12월 첫 거래일에 사서 1년 보유 ({table.index[0]} → {ends.iloc[-1]}, 기준일 {len(table)}개). "
                    "동일 비중(시총가중 제외), 전략·후보는 매수·매도 비용 0.3%씩 뺀 값, 배당 미포함.")

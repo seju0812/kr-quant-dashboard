@@ -1,5 +1,11 @@
 # kr-fundamental-dashboard
 
+**앱: https://kr-quant-dashboard.streamlit.app/**
+
+- **한 일:** 가치 스크리닝, 10년 백테스트, 딥 모멘텀 논문 재현
+- **결과:** 전 종목 대비 월 +0.95%p → 같은 크기 대비 +0.38%p(t 1.66) → 비용 후 +0.08%p(t 0.33), 결론 보류
+- **방법:** expanding walk-forward, 테스트 계획을 먼저 커밋하고 한 번만 실행
+
 코스피 전 종목의 PER·PBR·EPS·BPS·종가·시가총액·ROE 를 수집하고, 저PBR·고ROE 종목을 골라내는 스크립트입니다.
 
 ## 대시보드 앱 (`app.py`)
