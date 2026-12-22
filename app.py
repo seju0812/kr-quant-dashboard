@@ -1,0 +1,179 @@
+"""저PBR·고ROE 스크리닝과 10년 백테스트 결과를 보는 Streamlit 앱 (학습용).
+
+  .venv/bin/streamlit run app.py
+
+이미 만들어 둔 CSV만 읽는다. KRX·DART·네이버에 접속하거나 로그인하지 않는다
+(그래서 ttm·backtest·pykrx를 import하지 않는다. pykrx는 import만으로 KRX에 로그인한다).
+  스크리닝: fundamentals.csv + kospi_YYYYMMDD.csv(PBR) − financials.csv(금융업), screen.py와 같은 순서·경계 규칙
+  백테스트: backtest_yearly*.csv
+"""
+import glob
+import math
+import os
+import re
+
+import pandas as pd
+import streamlit as st
+
+FUNDAMENTALS_CSV = "fundamentals.csv"
+FINANCIALS_CSV = "financials.csv"
+YEARLY = {  # 전략 이름: (파일, 열)
+    "value (저PBR+고ROE)": ("backtest_yearly.csv", "전략(비용 후 %)"),
+    "value 시총가중": ("backtest_yearly_cap.csv", "전략(비용 후 %)"),
+    "value 부채필터(200%)": ("backtest_yearly_debt200.csv", "전략(비용 후 %)"),
+    "momentum": ("backtest_yearly_momentum.csv", "전략(비용 후 %)"),
+    "value_mom": ("backtest_yearly_value_mom.csv", "전략(비용 후 %)"),
+    "후보 전체": ("backtest_yearly.csv", "후보 전체(비용 후 %)"),
+    "KOSPI": ("backtest_yearly.csv", "KOSPI(%)"),
+    "예금": ("backtest_yearly.csv", "예금(%)"),
+}
+DEFAULT_SHOWN = ["value (저PBR+고ROE)", "후보 전체", "KOSPI", "예금"]
+
+PBR_HELP = "PBR(주가순자산비율) = 주가 ÷ 주당 순자산. 1보다 낮으면 회사 장부상 순자산보다 싸게 거래된다는 뜻입니다."
+ROE_HELP = "ROE(자기자본이익률) = 순이익 ÷ 자기자본. 주주 돈으로 1년에 몇 %를 벌었는지입니다. 여기선 최근 3년 평균."
+ONEOFF_HELP = ("일회성 의심: TTM PER과 KRX PER이 2배 이상 차이 나거나, 3년 평균 ROE는 마이너스인데 최근 흑자인 경우. "
+               "최근 실적이 크게 바뀌었으니 공시를 확인해 보라는 표시일 뿐, 종목을 빼지는 않습니다.")
+
+
+# ---------- 스크리닝 (screen.py와 같은 규칙) ----------
+
+def latest_kospi_csv():
+    files = sorted(f for f in glob.glob("kospi_*.csv") if re.fullmatch(r"kospi_\d{8}\.csv", os.path.basename(f)))
+    return files[-1]
+
+
+def cutoff_index(count, ratio):
+    return max(1, math.ceil(count * ratio))
+
+
+def take_lowest(df, key, ratio):
+    """key 낮은 쪽 ratio 비율 (경계값과 같은 값은 모두 포함)."""
+    ordered = df.sort_values(key, kind="stable")
+    limit = ordered[key].iloc[cutoff_index(len(ordered), ratio) - 1]
+    return ordered[ordered[key] <= limit], limit
+
+
+def take_highest(df, key, ratio):
+    """key 높은 쪽 ratio 비율 (경계값과 같은 값은 모두 포함)."""
+    ordered = df.sort_values(key, ascending=False, kind="stable")
+    limit = ordered[key].iloc[cutoff_index(len(ordered), ratio) - 1]
+    return ordered[ordered[key] >= limit], limit
+
+
+@st.cache_data
+def screening_universe():
+    """(대상 DataFrame, PBR 기준일, 단계별 개수)."""
+    path = latest_kospi_csv()
+    kospi = pd.read_csv(path, dtype={"종목코드": str, "날짜": str}, encoding="utf-8-sig")
+    funda = pd.read_csv(FUNDAMENTALS_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
+    fin = set(pd.read_csv(FINANCIALS_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")["종목코드"])
+    df = funda.merge(kospi[["종목코드", "PBR"]], on="종목코드", how="left")
+    counts = {"전체": len(df)}
+    df = df[~df["종목코드"].isin(fin)]
+    counts["금융업 제외 후"] = len(df)
+    df = df[df["TTM PER"].notna()]
+    counts["적자·계산 실패 제외 후"] = len(df)
+    df = df[(df["PBR"] > 0) & df["3년 평균 ROE(%)"].notna()]
+    counts["대상"] = len(df)
+    df["일회성 의심"] = df["일회성 의심"].fillna("")
+    day = kospi["날짜"].iloc[0]
+    return df, f"{day[:4]}-{day[4:6]}-{day[6:]}", counts
+
+
+def screen(df, pbr_ratio, roe_ratio):
+    low, pbr_limit = take_lowest(df, "PBR", pbr_ratio)
+    picked, roe_limit = take_highest(low, "3년 평균 ROE(%)", roe_ratio)
+    picked = picked.reset_index(drop=True)
+    picked.insert(0, "순위", range(1, len(picked) + 1))
+    return picked, len(low), pbr_limit, roe_limit
+
+
+# ---------- 백테스트 ----------
+
+@st.cache_data
+def yearly_returns():
+    """기준일 × 전략 연 수익률(%) 표."""
+    out = {}
+    for name, (path, col) in YEARLY.items():
+        t = pd.read_csv(path, encoding="utf-8-sig")
+        out[name] = t.set_index("기준일")[col]
+    table = pd.DataFrame(out)
+    ends = pd.read_csv("backtest_yearly.csv", encoding="utf-8-sig").set_index("기준일")["종료일"]
+    return table, ends
+
+
+def cumulative(table):
+    """첫 기준일 0%에서 시작하는 누적 수익률(%), 행은 [시작, 1년 뒤, ..., 끝]."""
+    growth = (1 + table / 100).cumprod().reset_index(drop=True)
+    start = pd.DataFrame([[1.0] * table.shape[1]], columns=table.columns)
+    return (pd.concat([start, growth], ignore_index=True) - 1) * 100
+
+
+def main():
+    st.set_page_config(page_title="저PBR·고ROE 학습 대시보드", layout="wide")
+    st.title("저PBR·고ROE 스크리닝과 10년 백테스트")
+    tab1, tab2 = st.tabs(["스크리닝", "백테스트"])
+
+    with tab1:
+        df, day, counts = screening_universe()
+        st.caption(f"데이터 기준일: PBR {day} (`{latest_kospi_csv()}`), 재무는 `{FUNDAMENTALS_CSV}` (DART TTM)")
+        c1, c2 = st.columns(2)
+        pbr_pct = c1.slider("PBR 하위 %", 5, 100, 30, 5, help=PBR_HELP)
+        roe_pct = c2.slider("3년 평균 ROE 상위 %", 5, 100, 30, 5, help=ROE_HELP)
+        c1.caption("**PBR**: " + PBR_HELP)
+        c2.caption("**ROE**: " + ROE_HELP)
+        picked, n_low, pbr_limit, roe_limit = screen(df, pbr_pct / 100, roe_pct / 100)
+        query = st.text_input("회사명 검색", "")
+        shown = picked[picked["회사명"].str.contains(query, case=False, regex=False)] if query else picked
+        n_flag = int((picked["일회성 의심"] != "").sum())
+        st.markdown(
+            f"대상 {counts['대상']}개 (금융업·적자 제외) → PBR 하위 {pbr_pct}% **{n_low}개** (PBR {pbr_limit:g} 이하) "
+            f"→ 3년 평균 ROE 상위 {roe_pct}% **{len(picked)}개** (ROE {roe_limit:g}% 이상), 일회성 의심 {n_flag}개"
+            + (f" · 검색 결과 {len(shown)}개" if query else ""))
+        view = shown[["순위", "종목코드", "회사명", "PBR", "3년 평균 ROE(%)", "TTM PER", "KRX PER",
+                      "시가총액(보통주+우선주)", "일회성 의심"]].copy()
+        view["시가총액(억원)"] = (view.pop("시가총액(보통주+우선주)") / 1e8).round(0).astype(int)
+        view["일회성 의심"] = view["일회성 의심"].map(lambda v: "⚠️ 의심" if v else "")
+        st.dataframe(view, hide_index=True, width="stretch",
+                     column_config={"PBR": st.column_config.NumberColumn(help=PBR_HELP, format="%.2f"),
+                                    "3년 평균 ROE(%)": st.column_config.NumberColumn(help=ROE_HELP, format="%.2f"),
+                                    "일회성 의심": st.column_config.TextColumn(help=ONEOFF_HELP)})
+        st.caption(ONEOFF_HELP)
+
+    with tab2:
+        table, ends = yearly_returns()
+        st.caption(f"매년 12월 첫 거래일에 사서 1년 보유 ({table.index[0]} → {ends.iloc[-1]}, 기준일 {len(table)}개). "
+                   "동일 비중(시총가중 제외), 전략·후보는 매수·매도 비용 0.3%씩 뺀 값, 배당 미포함.")
+        chosen = st.multiselect("보고 싶은 전략", list(YEARLY), default=DEFAULT_SHOWN)
+        if chosen:
+            cum = cumulative(table[chosen])
+            cum.index = pd.to_datetime([table.index[0]] + list(ends.values))
+            cum.index.name = "날짜"
+            st.subheader("10년 누적 수익률 (%)")
+            st.line_chart(cum)
+            total = cum.iloc[-1]
+            annual = ((1 + total / 100) ** (1 / len(table)) - 1) * 100
+            st.dataframe(pd.DataFrame({"10년 누적(%)": total.round(1), "연평균(%)": annual.round(2)}).T,
+                         width="stretch")
+            st.subheader("연도별 수익률 (%)")
+            yearly = table[chosen].copy()
+            yearly.index = [f"{b} → {e}" for b, e in zip(table.index, ends.values)]
+            yearly.index.name = "기준일 → 종료일"
+            st.dataframe(yearly.round(2), width="stretch")
+        st.subheader("결론: 저PBR+고ROE는 10년간 시장을 이기지 못했다")
+        st.markdown(
+            "- **결과:** value 전략 10년 누적 23.7%(연 2.1%)로 KOSPI 170.4%(연 10.5%)에 크게 뒤졌고, "
+            "같은 후보 전체를 동일 비중으로 산 38.7%보다도 낮았습니다. KOSPI를 이긴 해는 10년 중 2년입니다.\n"
+            "- **이유 1, 가치함정:** 싸 보이는 종목 중 계속 싼 채로 머문 회사가 많았습니다. 종합 건설업은 40번 선별돼 "
+            "평균 −11.7%였고, 한신공영은 8년 연속 선별돼 그 해들만 복리로 −58%였습니다.\n"
+            "- **이유 2, 대형주 장세:** 소수 대형주가 지수를 끌어올린 해(2024·2025 기준일)에는 동일 비중으로 산 중소형 "
+            "저PBR 종목이 KOSPI보다 25~45%p 뒤졌습니다. 후보 전체를 시총가중하면 205.6%로 KOSPI와 비슷해집니다.\n"
+            "- **바꿔 봐도 비슷합니다:** 부채비율 200% 초과 제외 27.6%, 모멘텀 21.1%. value_mom(56.3%)은 남은 종목이 "
+            "몇 개뿐인 해가 많아 운일 가능성이 큽니다.")
+
+    st.divider()
+    st.caption("투자 권유가 아닌 학습용 프로젝트입니다. 과거 결과는 미래 수익을 보장하지 않습니다.")
+
+
+if __name__ == "__main__":
+    main()
