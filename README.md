@@ -413,7 +413,7 @@ KRX_ID= KRX_PW= .venv/bin/python monthly_data.py --volumes    # 네이버 일별
 
 ### 테스트 결과 (월말 2020-12 ~ 2026-10, 71개월, 2026-12-22 실행)
 
-`TEST_PLAN.md`(커밋 `b6e0725`, `8e31ddd`)대로 `replicate_dm.py --all` 설정을 그대로 썼습니다. 예측 연도는 2021~2026이고, 해마다 다시 학습했습니다. 테스트 코드(`--test`)는 실행 전에 커밋했습니다(`d2a7fe6`). 그 전에 옵션 없이 돌린 2014~2020 출력과 저장된 예측이 이전과 같은지 확인했습니다. 실행은 한 번이었고, 오류로 다시 돌린 일은 없습니다. 전체 출력은 `test_dm_run.log`에 있습니다.
+`TEST_PLAN.md`(커밋 [`a4450b1`](https://github.com/seju0812/kr-quant-dashboard/commit/a4450b1), [`64f8a86`](https://github.com/seju0812/kr-quant-dashboard/commit/64f8a86))대로 `replicate_dm.py --all` 설정을 그대로 썼습니다. 예측 연도는 2021~2026이고, 해마다 다시 학습했습니다. 테스트 코드(`--test`)는 실행 전에 커밋했습니다([`462d279`](https://github.com/seju0812/kr-quant-dashboard/commit/462d279)). 그 전에 옵션 없이 돌린 2014~2020 출력과 저장된 예측이 이전과 같은지 확인했습니다. 실행은 한 번이었고, 오류로 다시 돌린 일은 없습니다. 전체 출력은 `test_dm_run.log`에 있습니다.
 
 **주 판정: 결론 보류.** 상위 10%의 같은 크기 대비 초과수익(비용 전)은 **월 +0.38%p, t 1.66**(71개월)입니다. 0보다 크지만 t 2에 못 미칩니다. 개발 구간(+0.54%p, t 2.70)보다 작습니다.
 

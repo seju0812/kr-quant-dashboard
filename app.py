@@ -65,6 +65,7 @@ def latest_kospi_csv():
 
 SCREEN_SUMMARY_CSV = os.path.join("public_data", "screening_summary.csv")
 THN_REPORT = os.path.join("reports", "thn_report.md")
+THN_REPORT_URL = "https://github.com/seju0812/kr-quant-dashboard/blob/main/reports/thn_report.md"
 SCREEN_METHOD = """
 - **대상:** KOSPI 전 종목 중 금융업(은행·보험·증권 등), 적자(TTM 지배주주 순이익 ≤ 0)·계산 실패, PBR·3년 평균 ROE가 없는 회사를 뺀 종목.
 - **1단계:** PBR(시가총액 ÷ 지배주주 자본)이 낮은 쪽 30%.
@@ -86,7 +87,7 @@ def screening_fallback():
                     f"{t['단계'].iloc[-2]} **{steps[-2]}개** → {t['단계'].iloc[-1]} **{steps[-1]}개**")
         st.dataframe(t.drop(columns="기준일").set_index("단계"), width="content")
     if os.path.exists(THN_REPORT):
-        st.markdown(f"**종목 리포트 예시:** 티에이치엔(019180) — 저장소의 [`{THN_REPORT}`]({THN_REPORT.replace(os.sep, '/')})")
+        st.markdown(f"**종목 리포트 예시:** 티에이치엔(019180) — [GitHub에서 보기]({THN_REPORT_URL})")
         with st.expander("티에이치엔(019180) 리포트 펼쳐 보기"):
             st.markdown(open(THN_REPORT, encoding="utf-8").read().replace("~", "\\~"))
 
