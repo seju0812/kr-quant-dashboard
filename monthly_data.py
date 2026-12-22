@@ -1,0 +1,255 @@
+"""딥 모멘텀 모델용 월별 데이터 준비 (모델은 아직 없음).
+
+  .venv/bin/python monthly_data.py --plan   # 월말 종목 목록만 받고, 종가를 몇 개 더 받아야 하는지 센다
+  .venv/bin/python monthly_data.py          # 전부 받아서 monthly_prices.csv, monthly_features.csv 저장
+
+기간: START_MONTH ~ END_MONTH 매월 마지막 거래일(월말).
+종목: 그 월말에 KOSPI에 상장돼 있던 종목 전부 (우선주 포함, 나중에 상장폐지된 종목도 그때는 포함 → 생존편향 방지).
+  - 종목 목록·시가총액: KRX 그날 전종목 시가총액 (backtest.market_caps, 로그인 필요)
+  - 수정종가: 네이버 기간 지정 시세(siseJson) 일별 종가에서 월말 종가를 뽑는다. 종목당 요청 1번.
+    pykrx의 네이버 조회는 최근 3,000 거래일(2014-10 이후)까지만 주고,
+    KRX 개별종목 시세는 수정주가를 요청해도 원래 종가를 준다(2026-12 확인: 삼성전자 2018 액면분할 미반영).
+    siseJson은 2008-12부터 수정주가를 주고 상장폐지 종목도 마지막 거래일까지 준다 (삼성전자·사조해표로 확인).
+    그 달에 거래가 없으면(거래정지) 그 전 마지막 종가를 쓴다
+  - 월말 달력: CALENDAR_TICKER(삼성전자)의 거래일
+  - 12개월 과거 수익률을 위해 종가는 HISTORY_START부터 받는다
+
+monthly_prices.csv : 월말, 종목코드, 수정종가, 시가총액(원, 그날 KRX 값)
+monthly_missing.csv : 상장돼 있었는데 종가를 못 받은 종목 (조용히 빼지 않음)
+monthly_extremes.csv : 월 수익률이 EXTREME_LOW 이하이거나 EXTREME_HIGH 이상인 경우 (점검용, 지우지 않음)
+monthly_features.csv : 종목·월말마다
+  - ret_1 ~ ret_12 : 과거 월별 수익률. ret_1 = 이번 달(전월말 → 이번 월말), ret_12 = 11개월 전 달
+  - mom_12_1       : 12개월 전 월말 → 1개월 전 월말 수익률 (backtest.py --strategy momentum과 같은 정의, 월말 기준)
+  - next_ret       : 다음 달 수익률 (이번 월말 → 다음 월말)                ← 라벨(정답) 전용
+  - next_decile    : 같은 달 종목들 사이에서 next_ret 10분위 (1 = 최하위, 10 = 최상위) ← 라벨 전용
+  - next_delisted  : 다음 월말에 KOSPI 목록에 없음(상장폐지·이전). next_ret은 다음 달 마지막 거래가 기준 ← 라벨 전용
+  특징(ret_*, mom_12_1)은 그 월말 이하 날짜의 가격만으로 계산한다 (assert로 확인).
+  next_* 열은 모델 입력에 넣으면 안 된다 (LABEL_COLUMNS).
+  마지막 달(END_MONTH)은 다음 달이 아직 끝나지 않아 라벨이 비어 있다.
+
+중간에 끊겨도: KRX 목록과 네이버 종가는 krx_cache/에 종목·날짜별로 저장돼서, 다시 실행하면 받은 것은 건너뛴다.
+응답 없는 연결은 30초 뒤 끊는다 (socket 기본값 + requests 둘 다).
+"""
+import argparse
+import csv
+import datetime
+import os
+import socket
+import sys
+import time
+
+import pandas as pd
+
+import backtest as bt  # pykrx·KRX 로그인·krx_cache 도우미를 같이 쓴다
+import ast
+
+import requests
+
+START_MONTH = "201001"
+END_MONTH = "202611"
+LOOKBACK = 12
+HISTORY_START = "20081201"   # 2010-01의 ret_12·mom_12_1에 2009-01 월말 종가가 필요해서 여유 있게
+PRICES_CSV = "monthly_prices.csv"
+FEATURES_CSV = "monthly_features.csv"
+FEATURE_COLUMNS = [f"ret_{k}" for k in range(1, LOOKBACK + 1)] + ["mom_12_1"]
+LABEL_COLUMNS = ["next_ret", "next_decile", "next_delisted"]
+END_DAY = "20261130"         # END_MONTH 마지막 날 (거래일이 아니어도 됨)
+CALENDAR_TICKER = "005930"
+NAVER_URL = "https://api.finance.naver.com/siseJson.naver"
+NAVER_PAUSE = 0.3            # 종목 사이 쉬는 시간(초): 네이버를 몰아치지 않게
+MAX_TRIES = 3
+SECONDS_PER_TICKER = (1.0, 3.0)  # 예상 시간: 종목당 요청 1번, 빠를 때 ~ 느릴 때
+EXTREME_LOW, EXTREME_HIGH = -0.70, 2.00
+MISSING_CSV = "monthly_missing.csv"
+EXTREMES_CSV = "monthly_extremes.csv"
+
+
+def adjusted_closes(ticker, start=HISTORY_START, end=END_DAY):
+    """네이버 수정종가 [[YYYYMMDD, 종가], ...]. krx_cache/naver_*.json.gz에 저장 (빈 결과는 저장 안 함 → 다음에 재시도).
+
+    응답은 [['날짜', '시가', '고가', '저가', '종가', ...], ["20081201", ...], ...] 모양의 파이썬 리터럴 글자.
+    """
+    def fetch():
+        params = dict(symbol=ticker, requestType=1, startTime=start, endTime=end, timeframe="day")
+        for attempt in range(MAX_TRIES):
+            try:
+                r = requests.get(NAVER_URL, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=bt.REQUEST_TIMEOUT)
+                r.raise_for_status()
+                rows = ast.literal_eval(r.text.strip())
+                assert rows and rows[0][4] == "종가", f"응답 모양이 다름: {r.text[:80]!r}"
+                time.sleep(NAVER_PAUSE)
+                return sorted([str(x[0]), float(x[4])] for x in rows[1:] if x[4] and float(x[4]) > 0)
+            except Exception:  # 응답 없음(30초)·끊김·이상한 응답 → 쉬었다가 다시
+                if attempt == MAX_TRIES - 1:
+                    raise
+                time.sleep(2 + attempt * 3)
+    return bt.cached(f"naver_{ticker}_{start}_{end}", fetch)
+
+
+def month_of(day):
+    return day[:6]
+
+
+def month_ends():
+    """HISTORY_START ~ END_DAY 각 달의 마지막 거래일 {YYYYMM: YYYYMMDD} (삼성전자 거래일 기준)."""
+    ends = {}
+    for day, _ in adjusted_closes(CALENDAR_TICKER):
+        ends[month_of(day)] = day  # 날짜순이라 마지막 값이 그 달 마지막 거래일
+    return ends
+
+
+def series_path(ticker):
+    return os.path.join(bt.KRX_CACHE, f"naver_{ticker}_{HISTORY_START}_{END_DAY}.json.gz")
+
+
+def monthly_last(series):
+    """일별 [(날짜, 종가)] → {YYYYMM: (그 달 마지막 거래일, 종가)}."""
+    out = {}
+    for day, price in series:
+        out[month_of(day)] = (day, price)
+    return out
+
+
+def price_at(last, months, i):
+    """i번째 월말의 종가와 그 날짜. 그 달 거래가 없으면 그 전 마지막 거래 (상장 전이면 None)."""
+    for j in range(i, -1, -1):
+        if months[j] in last:
+            return last[months[j]]
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--plan", action="store_true", help="월말 종목 목록만 받고 남은 다운로드 수와 예상 시간만 출력")
+    parser.add_argument("--test", metavar="종목코드", help="그 종목 하나만 받아 월말 종가 몇 개를 보여 주고 끝")
+    args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)
+    socket.setdefaulttimeout(bt.REQUEST_TIMEOUT)
+    bt.set_request_timeout(bt.REQUEST_TIMEOUT)  # requests는 timeout=None을 직접 넘겨서 socket 기본값을 무시한다
+    started = time.time()
+
+    if args.test:
+        t0 = time.time()
+        series = adjusted_closes(args.test)
+        last = monthly_last(series)
+        print(f"{args.test}: 일별 {len(series)}개, {series[0] if series else '-'} ~ {series[-1] if series else '-'}, "
+              f"월 {len(last)}개, {time.time() - t0:.1f}초")
+        for m in sorted(last)[:3] + ["..."] + sorted(last)[-3:]:
+            print("  ", m, last.get(m, ""))
+        return
+
+    ends = month_ends()
+    months = sorted(ends)                       # HISTORY_START 달부터 (과거 수익률 계산용)
+    out_months = [m for m in months if START_MONTH <= m <= END_MONTH]
+    print(f"월말 {len(out_months)}개 ({out_months[0]} ~ {out_months[-1]}), 종가는 {HISTORY_START} ~ {END_DAY}")
+    assert out_months[0] == START_MONTH and out_months[-1] == END_MONTH, "거래일 달력이 기간을 다 덮지 못함"
+
+    # 1) 월말마다 KOSPI 상장 종목과 시가총액 (KRX, 달마다 1번 호출, 캐시)
+    listed = {}
+    for i, m in enumerate(out_months, 1):
+        listed[m] = bt.market_caps(ends[m])     # {종목코드: [종가, 시가총액, 상장주식수]}
+        if i % 24 == 0 or i == len(out_months):
+            print(f"  종목 목록 [{i}/{len(out_months)}] {time.time() - started:.0f}초")
+    tickers = sorted({t for caps in listed.values() for t in caps})
+    todo = [t for t in tickers if not os.path.exists(series_path(t))]
+    fast, slow = (len(todo) * s / 3600 for s in SECONDS_PER_TICKER)
+    print(f"종목 {len(tickers)}개 중 종가를 새로 받을 종목 {len(todo)}개 → 예상 {fast:.1f}~{slow:.1f}시간")
+    if args.plan:
+        return
+
+    # 2) 종목별 수정종가 → 월말 종가만 남긴다 (일별 전체를 메모리에 다 들고 있지 않게)
+    last_by_ticker, missing = {}, []
+    for i, t in enumerate(tickers, 1):
+        try:
+            series = adjusted_closes(t)
+        except Exception as e:  # 세 번 다 실패한 종목은 건너뛰고 다음 실행 때 다시 (캐시 안 됨)
+            print(f"  {t} 실패: {type(e).__name__} {str(e)[:80]}")
+            series = []
+        if series:
+            last_by_ticker[t] = monthly_last(series)
+        else:
+            missing.append(t)
+        if i % 100 == 0 or i == len(tickers):
+            print(f"  종가 [{i}/{len(tickers)}] {time.time() - started:.0f}초, 못 받음 {len(missing)}개")
+
+    # 3) monthly_prices.csv
+    price_rows, feature_rows = [], []
+    for i, m in enumerate(months):
+        if m not in listed:
+            continue
+        for t, (_, cap, _) in sorted(listed[m].items()):
+            last = last_by_ticker.get(t)
+            now = price_at(last, months, i) if last else None
+            if not now:
+                continue
+            price_rows.append({"월말": bt.dash(ends[m]), "종목코드": t, "수정종가": now[1], "시가총액": int(cap)})
+
+            # 4) 특징: 이번 월말 이하 가격만
+            past = [price_at(last, months, i - k) if i - k >= 0 else None for k in range(LOOKBACK + 1)]
+            assert all(p is None or p[0] <= ends[m] for p in past), f"{t} {m}: 특징에 미래 가격"
+            row = {"월말": bt.dash(ends[m]), "종목코드": t}
+            for k in range(1, LOOKBACK + 1):
+                a, b = past[k - 1], past[k]
+                row[f"ret_{k}"] = round(a[1] / b[1] - 1, 6) if a and b else ""
+            row["mom_12_1"] = round(past[1][1] / past[12][1] - 1, 6) if past[1] and past[12] else ""
+
+            # 5) 라벨: 다음 달 (모델 입력 금지)
+            row["next_ret"], row["next_delisted"] = "", ""
+            nxt_month = months[i + 1] if i + 1 < len(months) else None
+            if nxt_month and nxt_month in listed:
+                still = t in listed[nxt_month]
+                nxt = last.get(nxt_month) or (now if still else None)  # 다음 달 거래 없음: 상장 중이면 정지(0%)
+                if nxt:
+                    row["next_ret"] = round(nxt[1] / now[1] - 1, 6)
+                    row["next_delisted"] = 0 if still else 1
+            feature_rows.append(row)
+
+    # 다음 달 수익률 10분위 (같은 달 안에서, 1 = 최하위)
+    df = pd.DataFrame(feature_rows)
+    labeled = df["next_ret"] != ""
+    ranks = df[labeled].groupby("월말")["next_ret"].rank(method="first")
+    sizes = df[labeled].groupby("월말")["next_ret"].transform("size")
+    df["next_decile"] = ""
+    df.loc[labeled, "next_decile"] = ((ranks - 1) * 10 // sizes + 1).astype(int)
+    df = df[["월말", "종목코드"] + FEATURE_COLUMNS + LABEL_COLUMNS]
+
+    with open(PRICES_CSV, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=["월말", "종목코드", "수정종가", "시가총액"])
+        writer.writeheader()
+        writer.writerows(price_rows)
+    df.to_csv(FEATURES_CSV, index=False, encoding="utf-8-sig")
+
+    # 못 받은 종목: 언제 상장돼 있었고, 마지막 달에도 목록에 있었는지(없으면 그 사이 상장폐지·이전)
+    miss_rows = []
+    for t in missing:
+        on = [m for m in out_months if t in listed[m]]
+        miss_rows.append({"종목코드": t, "목록 첫 달": on[0], "목록 마지막 달": on[-1], "목록 달 수": len(on),
+                          "상장폐지": "예" if t not in listed[out_months[-1]] else "아니오"})
+    pd.DataFrame(miss_rows, columns=["종목코드", "목록 첫 달", "목록 마지막 달", "목록 달 수", "상장폐지"]
+                 ).to_csv(MISSING_CSV, index=False, encoding="utf-8-sig")
+
+    # 극단 월 수익률 (ret_1 = 이번 달 수익률). 지우지 않고 목록만
+    r1 = pd.to_numeric(df["ret_1"], errors="coerce")
+    ext = df.loc[(r1 <= EXTREME_LOW) | (r1 >= EXTREME_HIGH), ["월말", "종목코드", "ret_1"]].copy()
+    price = {(r["월말"], r["종목코드"]): r["수정종가"] for r in price_rows}
+    by_dash = {bt.dash(ends[m]): m for m in months}
+    ext["전월말"] = [bt.dash(ends[months[months.index(by_dash[d]) - 1]]) for d in ext["월말"]]
+    ext["전월 종가"] = [price.get((p, t), "") for p, t in zip(ext["전월말"], ext["종목코드"])]
+    ext["이번 달 종가"] = [price.get((d, t), "") for d, t in zip(ext["월말"], ext["종목코드"])]
+    ext["수익률(%)"] = (r1[ext.index] * 100).round(1)
+    ext = ext.drop(columns="ret_1")
+    ext.to_csv(EXTREMES_CSV, index=False, encoding="utf-8-sig")
+
+    print(f"\n종목 {len(tickers)}개, 종가 못 받음 {len(missing)}개"
+          + (f" (예: {', '.join(missing[:10])})" if missing else ""))
+    print(f"극단 월 수익률 ({EXTREME_LOW:+.0%} 이하 또는 {EXTREME_HIGH:+.0%} 이상) {len(ext)}건 → {EXTREMES_CSV}, "
+          f"못 받은 종목 목록 → {MISSING_CSV}")
+    print(f"저장: {PRICES_CSV} ({len(price_rows)}행), {FEATURES_CSV} ({len(df)}행, 라벨 있음 {int(labeled.sum())}행), "
+          f"{time.time() - started:.0f}초")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (bt.KrxError, bt.DartLimitError) as e:
+        sys.exit(f"중단: {e}")
