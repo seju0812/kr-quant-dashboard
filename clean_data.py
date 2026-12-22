@@ -19,7 +19,9 @@ monthly_clean.csv (학습용, 원본은 그대로):
   - 빈칸 달이 ret_1~12(이번 달 포함 12개월, mom_12_1은 그 부분집합)에 들어가는 행은 뺀다
   - 정답 next_ret: 월말 종가에 사서, 다음 월말부터 처음으로 거래(거래량>0)가 있는 월말 종가에 판 수익률.
     그 전에 상장폐지되면 마지막 거래일 종가(정리매매 포함). 판 날짜는 exit_date.
-    정지 후 한 번도 거래 없이 사라진 경우(합병·이전상장 추정)는 0%로 두고 clean_vanished.csv에 목록.
+    정지 후 한 번도 거래 없이 사라진 경우(clean_vanished.csv): 합병(VANISHED_MERGERS)은 0%,
+    나머지는 KRX 개별종목 원래 종가(--fetch-vanished로 1번 조회해 krxraw_ 캐시)에 정리매매가 있으면 그 마지막 종가,
+    없으면 보수적으로 −100% (판 날짜는 다음 월말).
     2026-11까지 정지 중(결과 모름), 보유 기간에 빈칸 달이 낀 행, 마지막 달은 뺀다
   - 과거 12개월 특징이 다 있는 행만 남긴다
   - next_decile: 남은 종목끼리 매달 다시 계산
@@ -54,10 +56,13 @@ OUT_MISMATCH = "clean_cap_mismatch.csv"
 OUT_KRX_NAVER = "clean_krx_vs_naver.csv"
 OUT_BLANKS = "clean_blank_months.csv"
 OUT_VANISHED = "clean_vanished.csv"
+OUT_VANISHED_TODO = "clean_vanished_todo.csv"
+VANISHED_MERGERS = {"008560": "메리츠금융지주에 흡수합병 (2023-04 주식교환)"}  # 0% 그대로 두는 합병
 EXIT_NEXT, EXIT_RESUMED = "다음 월말에 거래", "정지 뒤 나중 월말에 거래 재개"
 EXIT_DELISTED, EXIT_VANISHED = "그 전에 상장폐지 (마지막 거래일)", "정지 후 거래 없이 사라짐"
 EXIT_UNKNOWN, EXIT_LAST = "2026-11까지 정지 (결과 모름)", "마지막 달 (다음 월말 없음)"
-EXIT_KINDS = [EXIT_NEXT, EXIT_RESUMED, EXIT_DELISTED, EXIT_VANISHED, EXIT_UNKNOWN, EXIT_LAST]
+EXIT_KRX_LIQ, EXIT_ZERO = "네이버엔 없고 KRX에 정리매매 있음", "정리매매 자료 없음 → −100%"
+EXIT_KINDS = [EXIT_NEXT, EXIT_RESUMED, EXIT_DELISTED, EXIT_VANISHED, EXIT_KRX_LIQ, EXIT_ZERO, EXIT_UNKNOWN, EXIT_LAST]
 FEATURES_CSV = "monthly_features.csv"
 CLEAN_CSV = "monthly_clean.csv"
 LOOKBACK = 12
@@ -401,19 +406,42 @@ def build(months, types, ext, mis):
     entry = [info[t][0][m.replace("-", "")][0] for t, m in zip(df["종목코드"], df["월말"])]
     df["entry_close"] = entry
     df["next_ret"] = [round(e[2] / p - 1, 6) if e[2] else float("nan") for e, p in zip(exits, entry)]
-    hold_blank = pd.Series([any((t, months[j]) in blank for j in range(idx[m] + 1, e[3] + 1))
-                            for t, m, e in zip(df["종목코드"], df["월말"], exits)], index=df.index)
+    # 정지 후 거래 없이 사라진 행: 합병은 0% 그대로, 나머지는 KRX 원래 종가로 정리매매 확인 (없으면 −100%)
+    missing = []
+    for ix in df.index[df["exit_kind"] == EXIT_VANISHED]:
+        t, m = df.at[ix, "종목코드"], df.at[ix, "월말"]
+        if t in VANISHED_MERGERS:
+            continue
+        raw = load_krx_raw(t, m)
+        if raw is None:
+            missing.append((t, m))
+            continue
+        start = m.replace("-", "")
+        base = [c for d, c, v in raw if d == start]
+        after = [(d, c) for d, c, v in raw if d > start and v > 0]
+        if base and after:
+            d, c = after[-1]
+            df.loc[ix, ["exit_kind", "exit_date", "next_ret", "hold_end"]] = [
+                EXIT_KRX_LIQ, bt_dash(d), round(c / base[0] - 1, 6), month_pos[bt_dash(d)[:7]]]
+        else:
+            df.loc[ix, ["exit_kind", "exit_date", "next_ret", "hold_end"]] = [EXIT_ZERO, months[idx[m] + 1], -1.0, idx[m] + 1]
+    if missing:
+        pd.DataFrame(missing, columns=["종목코드", "월말"]).to_csv(OUT_VANISHED_TODO, index=False, encoding="utf-8-sig")
+        raise SystemExit(f"KRX 원래 종가 캐시가 없는 행 {len(missing)}개 → {OUT_VANISHED_TODO}. "
+                         "먼저 .venv/bin/python clean_data.py --fetch-vanished (KRX 로그인 1번, 종목마다 1번 조회)")
+    hold_blank = pd.Series([any((t, months[j]) in blank for j in range(idx[m] + 1, int(e) + 1))
+                            for t, m, e in zip(df["종목코드"], df["월말"], df["hold_end"])], index=df.index)
     kinds = df["exit_kind"].value_counts()
     print("\n정답 판정 (8단계 뒤 행 기준):")
     for k in EXIT_KINDS:
         print(f"  {k}: {int(kinds.get(k, 0)):,}행")
 
-    vanished = df[df["exit_kind"] == EXIT_VANISHED]
+    vanished = df[df["exit_kind"].isin([EXIT_VANISHED, EXIT_KRX_LIQ, EXIT_ZERO])]
     names = dict(zip(types["종목코드"], types["이름"]))
-    van = vanished[["종목코드", "월말", "exit_date", "next_delisted"]].copy()
+    van = vanished[["종목코드", "월말", "exit_kind", "exit_date", "next_ret", "next_delisted"]].copy()
     van.insert(1, "이름", van["종목코드"].map(names))
     van["네이버 마지막 행"] = [bt_dash(daily_by_code[t][-1][0]) for t in van["종목코드"]]
-    van["정지 시작(마지막 거래 다음 날)"] = [next_row_date(daily_by_code[t], e) for t, e in zip(van["종목코드"], van["exit_date"])]
+    van["합병 메모"] = van["종목코드"].map(VANISHED_MERGERS).fillna("")
     van.to_csv(OUT_VANISHED, index=False, encoding="utf-8-sig")
 
     df = df[df["exit_kind"] != EXIT_UNKNOWN]
@@ -451,10 +479,55 @@ def build(months, types, ext, mis):
     print(k.rename(columns={"size": "행", "mean": "평균(%)", "median": "중앙(%)"}).to_string())
     print(f"표시: next_suspended=1 {int((df['next_suspended'] == 1).sum())}, flag_share_change_kept=1 {int(df['flag_share_change_kept'].sum())}, "
           f"next_delisted=1 {int((df['next_delisted'] == 1).sum())}")
-    print(f"\n정지 후 한 번도 거래 없이 사라진 경우 {len(van)}행 ({van['종목코드'].nunique()}종목) → {OUT_VANISHED} (수익률 0%로 남겨 둠)")
+    print(f"\n정지 후 한 번도 거래 없이 사라진 경우 {len(van)}행 ({van['종목코드'].nunique()}종목) → {OUT_VANISHED} (합병은 0%, 나머지는 KRX 정리매매 가격 또는 −100%)")
     print(van.to_string(index=False))
 
     verify(checked, feats, prices, blank, susp, months, idx, common)
+
+
+def krx_raw_path(code, month_end):
+    start = month_end.replace("-", "")
+    end = f"{int(start[:4]) + 1}{start[4:]}"
+    return os.path.join(KRX_CACHE, f"krxraw_{code}_{start}_{end}.json.gz"), start, end
+
+
+def load_krx_raw(code, month_end):
+    """KRX 개별종목 원래 종가 [[날짜, 종가, 거래량], ...] (월말부터 1년). 아직 안 받았으면 None (빈 결과도 저장돼 있음)."""
+    path, _, _ = krx_raw_path(code, month_end)
+    if not os.path.exists(path):
+        return None
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        return json.load(f)["rows"]
+
+
+def fetch_vanished():
+    """OUT_VANISHED_TODO의 행마다 KRX 개별종목 시세(원래 종가)를 딱 1번 조회해 캐시 (빈 결과도 저장 → 다시 조회 안 함)."""
+    todo = pd.read_csv(OUT_VANISHED_TODO, dtype={"종목코드": str}, encoding="utf-8-sig")
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):   # 로그인 안내문(아이디 포함) 숨김
+        import backtest as bt
+        from pykrx.website.krx.market.core import 개별종목시세
+        from pykrx.website.krx.market.ticker import get_stock_ticker_isin
+    bt.set_request_timeout(bt.REQUEST_TIMEOUT)
+    for code, m in todo[["종목코드", "월말"]].itertuples(index=False):
+        path, start, end = krx_raw_path(code, m)
+        if os.path.exists(path):
+            print(f"  {code} {m}: 이미 받음")
+            continue
+        try:
+            isin = get_stock_ticker_isin(code)
+            out = 개별종목시세().read(isuCd=isin, strtDd=start, endDd=end, adjStkPrc=1)["output"]
+            rows = [[r["TRD_DD"].replace("/", ""), float(r["TDD_CLSPRC"].replace(",", "")), int(r["ACC_TRDVOL"].replace(",", ""))]
+                    for r in out if r["TDD_CLSPRC"].replace(",", "").replace("-", "")]
+            note = f"ISIN {isin}"
+        except Exception as e:  # 조회 실패도 '자료 없음'으로 저장 (한 번만 조회)
+            rows, note = [], f"조회 실패 {type(e).__name__}: {str(e)[:60]}"
+        with gzip.open(path, "wt", encoding="utf-8") as f:
+            json.dump({"rows": sorted(rows), "note": note}, f, ensure_ascii=False)
+        traded = [r for r in rows if r[0] > start and r[2] > 0]
+        print(f"  {code} {m}: {note}, {len(rows)}행, 월말 뒤 거래 {len(traded)}일"
+              + (f" ({traded[0][0]}~{traded[-1][0]}, 마지막 종가 {traded[-1][1]:,.0f})" if traded else ""))
 
 
 def bt_dash(day):
@@ -506,11 +579,11 @@ def verify(df, feats, prices, blank, susp, months, idx, common):
         assert not susp[(t, m)], "월말 정지 행"
         assert not any((t, months[i - k]) in blank for k in range(LOOKBACK) if i - k >= 0), "특징에 빈칸 달"
         assert kind not in (EXIT_UNKNOWN, EXIT_LAST)
-        assert (ex > m) if kind != EXIT_VANISHED else (ex <= m), "판 날짜 순서"
+        assert (ex > m) if kind != EXIT_VANISHED else (ex <= m and t in VANISHED_MERGERS), "판 날짜 순서"
         if kind == EXIT_NEXT:
             assert ex == months[i + 1]
         assert end >= (i if kind == EXIT_VANISHED else i + 1), "보유 마지막 달"
-        assert kind in (EXIT_DELISTED, EXIT_VANISHED) or months[end] == ex, "판 월말"
+        assert kind in (EXIT_DELISTED, EXIT_VANISHED, EXIT_KRX_LIQ) or months[end] == ex, "판 월말"
         assert not any((t, months[j]) in blank for j in range(i + 1, end + 1)), "보유 기간에 빈칸 달"
     spread = df.groupby("월말")["next_decile"].value_counts().unstack().fillna(0)
     assert (spread.max(axis=1) - spread.min(axis=1)).max() <= 1, "10분위 개수 불균형"
@@ -522,4 +595,8 @@ def verify(df, feats, prices, blank, susp, months, idx, common):
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if "--fetch-vanished" in sys.argv:
+        fetch_vanished()
+    else:
+        main()
