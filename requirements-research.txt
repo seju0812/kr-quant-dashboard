@@ -1,0 +1,9 @@
+# 연구용 (데이터 수집, 백테스트, 딥 모멘텀 모델, make_public_data.py). 프로젝트 .venv (Python 3.14)에서 쓰는 버전.
+# 설치: .venv/bin/python -m pip install -r requirements-research.txt
+-r requirements.txt
+numpy==2.5.5
+openpyxl==3.1.5
+pykrx==1.2.10
+python-dotenv==1.2.4
+requests==2.34.2
+xgboost==3.5.0

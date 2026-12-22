@@ -2,6 +2,26 @@
 
 코스피 전 종목의 PER·PBR·EPS·BPS·종가·시가총액·ROE 를 수집하고, 저PBR·고ROE 종목을 골라내는 스크립트입니다.
 
+## 대시보드 앱 (`app.py`)
+
+가치 스크리닝, 10년 백테스트, 딥 모멘텀 논문 재현 결과를 보는 Streamlit 앱입니다. 저장된 CSV만 읽고, KRX·DART·네이버에 접속하지 않습니다.
+
+```bash
+pip install -r requirements.txt      # 앱 실행용: streamlit, pandas, altair만
+streamlit run app.py
+```
+
+| 탭 | 읽는 파일 | git에 있음 |
+|---|---|---|
+| 백테스트 | `backtest_yearly*.csv` 5개 (연도별 수익률 요약) | 예 |
+| 딥 모멘텀 | `public_data/dm_months.csv`, `dm_deciles.csv`, `dm_summary.csv` (월별·등급별 요약, 종목별 값 없음) | 예 |
+| 스크리닝 | `fundamentals.csv`, `financials.csv`, `kospi_YYYYMMDD.csv` (종목별 원본) | **아니요** |
+
+- **원본 시세는 재배포하지 않습니다.** 스크리닝 원본(KRX 시세·지표)과 딥 모멘텀 입력(`monthly_prices*.csv`, 예측 파일)은 git에 넣지 않습니다.
+- 스크리닝 원본이 없으면 스크리닝 탭은 방법, 단계별 종목 수(`public_data/screening_summary.csv`), 티에이치엔 리포트만 보여줍니다. 아래 순서로 원본을 만들면 전체 표가 보입니다.
+- `public_data/`는 로컬 연구 결과에서 `.venv/bin/python make_public_data.py`로 만듭니다. `robustness_dm.py` 함수로 계산하고, 이미 있는 파일은 덮어쓰지 않습니다.
+- 연구용 스크립트(수집·백테스트·모델)는 `requirements-research.txt`로 설치합니다: `.venv/bin/python -m pip install -r requirements-research.txt`
+
 ## 실행 방법
 
 ```bash
@@ -38,7 +58,7 @@ OpenDART 재무제표로 **최근 4분기(TTM) 기준 PER** 과 **3년 평균 RO
 ### 준비
 
 ```bash
-.venv/bin/pip install requests python-dotenv
+.venv/bin/python -m pip install -r requirements-research.txt
 echo "DART_API_KEY=발급받은키" > .env     # opendart.fss.or.kr 에서 무료 발급. .env 는 깃에 올라가지 않음
 .venv/bin/python collect.py                # 시가총액·KRX PER 을 쓰기 위해 kospi_날짜.csv 가 먼저 있어야 함
 ```

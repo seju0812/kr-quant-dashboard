@@ -1,13 +1,14 @@
-"""저PBR·고ROE 스크리닝과 10년 백테스트 결과를 보는 Streamlit 앱 (학습용).
+"""저PBR·고ROE 스크리닝, 10년 백테스트, 딥 모멘텀 재현 결과를 보는 Streamlit 앱 (학습용).
 
-  .venv/bin/streamlit run app.py
+  streamlit run app.py      (설치: pip install -r requirements.txt)
 
 이미 만들어 둔 CSV만 읽는다. KRX·DART·네이버에 접속하거나 로그인하지 않는다
-(그래서 ttm·backtest·pykrx를 import하지 않는다. pykrx는 import만으로 KRX에 로그인한다).
-  스크리닝: fundamentals.csv + kospi_YYYYMMDD.csv(PBR) − financials.csv(금융업), screen.py와 같은 순서·경계 규칙
-  백테스트: backtest_yearly*.csv
-  딥 모멘텀: 저장된 예측 replicate_dm_predictions_all.csv(개발 2014–2020) + test_dm_predictions_all.csv(테스트),
-            시총은 monthly_prices*.csv. 재학습하지 않고, 계산은 robustness_dm.py 함수(portfolio, net)를 그대로 쓴다.
+(그래서 ttm·backtest·pykrx·xgboost와 그것을 쓰는 연구 스크립트를 import하지 않는다).
+  스크리닝: fundamentals.csv + kospi_YYYYMMDD.csv(PBR) − financials.csv(금융업), screen.py와 같은 순서·경계 규칙.
+            이 원본 파일은 git에 없다(원본 시세 재배포 안 함). 없으면 public_data/screening_summary.csv의
+            단계별 개수와 방법 설명만 보여준다
+  백테스트: backtest_yearly*.csv (연도별 요약)
+  딥 모멘텀: public_data/dm_*.csv (make_public_data.py가 robustness_dm.py 함수로 만든 월별·등급별 요약, 종목별 값 없음)
 """
 import glob
 import math
@@ -18,9 +19,6 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-import robustness_dm as rdm
-from model_xgb import TEST_START, decile_returns, month_decile
-from walkforward import t_value
 
 FUNDAMENTALS_CSV = "fundamentals.csv"
 FINANCIALS_CSV = "financials.csv"
@@ -60,8 +58,37 @@ ONEOFF_HELP = ("일회성 의심: TTM PER과 KRX PER이 2배 이상 차이 나�
 # ---------- 스크리닝 (screen.py와 같은 규칙) ----------
 
 def latest_kospi_csv():
+    """가장 최근 kospi_YYYYMMDD.csv, 없으면 None."""
     files = sorted(f for f in glob.glob("kospi_*.csv") if re.fullmatch(r"kospi_\d{8}\.csv", os.path.basename(f)))
-    return files[-1]
+    return files[-1] if files else None
+
+
+SCREEN_SUMMARY_CSV = os.path.join("public_data", "screening_summary.csv")
+THN_REPORT = os.path.join("reports", "thn_report.md")
+SCREEN_METHOD = """
+- **대상:** KOSPI 전 종목 중 금융업(은행·보험·증권 등), 적자(TTM 지배주주 순이익 ≤ 0)·계산 실패, PBR·3년 평균 ROE가 없는 회사를 뺀 종목.
+- **1단계:** PBR(시가총액 ÷ 지배주주 자본)이 낮은 쪽 30%.
+- **2단계:** 그중 3년 평균 ROE(DART 사업보고서, 기초·기말 평균 지배주주지분)가 높은 쪽 30%. 경계값과 같은 종목은 모두 포함.
+- **재무:** DART 연결재무제표 TTM(최근 4분기). **PBR·시가총액:** 기준일 KRX 값.
+"""
+
+
+def screening_fallback():
+    """원본(fundamentals·financials·kospi_*.csv)이 없을 때: 방법, 단계별 개수, 리포트."""
+    st.info("원본 시세는 재배포하지 않습니다. 이 공개판에는 종목별 표 대신 방법과 단계별 개수만 있습니다. "
+            "로컬에서 원본 파일을 만들면(README의 실행 방법) 전체 표가 보입니다.")
+    st.markdown("**선별 방법 (기본값: PBR 하위 30% → 3년 평균 ROE 상위 30%)**" + SCREEN_METHOD)
+    if os.path.exists(SCREEN_SUMMARY_CSV):
+        t = pd.read_csv(SCREEN_SUMMARY_CSV, encoding="utf-8-sig")
+        n = dict(zip(t["단계"], t["종목 수"]))
+        steps = t["종목 수"].tolist()
+        st.markdown(f"**단계별 종목 수 (기준일 {t['기준일'].iloc[0]})**: 대상 **{n['대상']}개** → "
+                    f"{t['단계'].iloc[-2]} **{steps[-2]}개** → {t['단계'].iloc[-1]} **{steps[-1]}개**")
+        st.dataframe(t.drop(columns="기준일").set_index("단계"), width="content")
+    if os.path.exists(THN_REPORT):
+        st.markdown(f"**종목 리포트 예시:** 티에이치엔(019180) — 저장소의 [`{THN_REPORT}`]({THN_REPORT.replace(os.sep, '/')})")
+        with st.expander("티에이치엔(019180) 리포트 펼쳐 보기"):
+            st.markdown(open(THN_REPORT, encoding="utf-8").read().replace("~", "\\~"))
 
 
 def cutoff_index(count, ratio):
@@ -161,9 +188,16 @@ def cumulative_chart(cum, years, dates):
 
 # ---------- 딥 모멘텀 (저장된 예측만 읽음) ----------
 
-DM_FILES = {"개발 (2014–2020)": rdm.ALL_PRED_CSV, "테스트 (2021–2026)": rdm.TEST_PRED_CSV}
-DM_NEEDED = [rdm.ALL_PRED_CSV, rdm.TEST_PRED_CSV, rdm.PRICES_CSV, rdm.PRICES_KOSDAQ_CSV]
-DM_COLORS = {"개발 (2014–2020)": "#7f8c99", "테스트 (2021–2026)": "#d62728"}
+DEV, TEST = "개발 (2014–2020)", "테스트 (2021–2026)"
+PUBLIC_DIR = "public_data"
+DM_MONTHS_CSV = os.path.join(PUBLIC_DIR, "dm_months.csv")
+DM_DECILES_CSV = os.path.join(PUBLIC_DIR, "dm_deciles.csv")
+DM_SUMMARY_CSV = os.path.join(PUBLIC_DIR, "dm_summary.csv")
+DM_NEEDED = [DM_MONTHS_CSV, DM_DECILES_CSV, DM_SUMMARY_CSV]
+DM_COSTS = [0.003, 0.005, 0.010]   # robustness_dm.py COSTS, BASE_COST, PASS_T와 같은 값
+DM_BASE_COST = 0.003
+DM_PASS_T = 2.0
+DM_COLORS = {DEV: "#7f8c99", TEST: "#d62728"}
 DM_TERMS = """
 - **점수 10등급:** 모델이 매달 종목마다 낸 점수를 그달 안에서 10등급으로 나눈 것(1 = 가장 낮음, 10 = 가장 높음).
 - **상위 10%:** 점수 10등급 종목을 동일 비중으로 한 달 보유한다고 본 가상 포트폴리오.
@@ -182,45 +216,36 @@ DM_LIMITS = """
 """
 
 
+def t_value(x):
+    """walkforward.t_value와 같은 식: 평균 ÷ (표준편차 ÷ √n)."""
+    x = pd.Series(x).dropna()
+    return x.mean() / (x.std(ddof=1) / math.sqrt(len(x))) if len(x) > 1 and x.std(ddof=1) > 0 else float("nan")
+
+
 @st.cache_data
 def dm_months():
-    """{구간: 달별 표}, {구간: 점수 10분위 평균 수익률(%)}, {구간: 산 종목 평균 시총 10분위}.
-
-    robustness_dm.py main()과 같은 준비(시총 붙이기, 그달 시총·점수 10분위, 같은 크기 평균) 뒤 portfolio()."""
-    caps = pd.concat([pd.read_csv(f, dtype={"종목코드": str}, encoding="utf-8-sig", usecols=["월말", "종목코드", "시가총액"])
-                      for f in (rdm.PRICES_CSV, rdm.PRICES_KOSDAQ_CSV)], ignore_index=True)
-    months, deciles, cap_dec = {}, {}, {}
-    for name, path in DM_FILES.items():
-        p = pd.read_csv(path, dtype={"종목코드": str}, encoding="utf-8-sig")
-        p = p[p["월말"] >= TEST_START] if path == rdm.TEST_PRED_CSV else p[p["월말"] < TEST_START]
-        p = p.merge(caps, on=["월말", "종목코드"], how="left", validate="one_to_one")
-        assert p["시가총액"].notna().all()
-        p["cap_dec"] = month_decile(p, "시가총액")
-        p["s_dec"] = month_decile(p, "score")
-        p["size_mean"] = p.groupby(["월말", "cap_dec"])["next_ret"].transform("mean")
-        top = lambda g: g[g["s_dec"] == 10]  # noqa: E731
-        model = rdm.portfolio(p, top, lambda g, sel: g["next_ret"].mean())
-        size_adj = rdm.portfolio(p, top, lambda g, sel: sel["size_mean"])
-        months[name] = pd.DataFrame({"전 종목 대비": model["초과"], "같은 크기 대비": size_adj["초과"],
-                                     "회전": size_adj["회전"]})
-        deciles[name] = decile_returns(p, "score")
-        cap_dec[name] = p.loc[p["s_dec"] == 10, "cap_dec"].mean()
-    return months, deciles, cap_dec
+    """{구간: 달별 표}, {구간: 점수 10등급 평균 수익률(%)}, {구간: 산 종목 평균 시총 10분위} — public_data 요약만 읽음."""
+    m = pd.read_csv(DM_MONTHS_CSV, encoding="utf-8-sig")
+    d = pd.read_csv(DM_DECILES_CSV, encoding="utf-8-sig")
+    c = pd.read_csv(DM_SUMMARY_CSV, encoding="utf-8-sig").set_index("구간")["산 종목 평균 시총 10분위"]
+    months = {k: m[m["구간"] == k].set_index("월말")[["전 종목 대비", "같은 크기 대비", "회전"]] for k in (DEV, TEST)}
+    deciles = {k: d[d["구간"] == k].set_index("등급")["수익률(%)"].rename_axis("분위") for k in (DEV, TEST)}
+    return months, deciles, {k: c[k] for k in (DEV, TEST)}
 
 
 def dm_tab():
     missing = [f for f in DM_NEEDED if not os.path.exists(f)]
     if missing:
         st.info("딥 모멘텀 결과 파일이 없어 이 탭을 그릴 수 없습니다: " + ", ".join(f"`{f}`" for f in missing)
-                + ". 이 앱은 저장된 예측만 읽고 학습하지 않습니다. 파일을 만드는 방법은 README의 \"딥 모멘텀\" 절을 보세요.")
+                + ". 이 앱은 저장된 요약만 읽고 학습하지 않습니다. 로컬에서 `make_public_data.py`로 만듭니다(README 참고).")
         return
     months, deciles, cap_dec = dm_months()
-    dev, test = DM_FILES
+    dev, test = DEV, TEST
 
     # 1. 판정 카드
     x = months[test]["같은 크기 대비"]
     mean, tm = x.mean(), t_value(x)
-    verdict = "재현됨" if tm >= rdm.PASS_T else "결론 보류" if mean > 0 else "재현 실패"
+    verdict = "재현됨" if tm >= DM_PASS_T else "결론 보류" if mean > 0 else "재현 실패"
     with st.container(border=True):
         st.markdown(f"### 테스트 판정: {verdict}")
         c1, c2, c3 = st.columns(3)
@@ -244,7 +269,7 @@ def dm_tab():
 
     # 3. 상위 10% 초과수익이 줄어드는 과정
     st.subheader("상위 10%의 월 초과수익이 줄어드는 과정")
-    base = rdm.BASE_COST
+    base = DM_BASE_COST
     steps = [("① 전 종목 대비\n(비용 전)", lambda m: m["전 종목 대비"]),
              ("② 같은 크기 대비\n(비용 전)", lambda m: m["같은 크기 대비"]),
              (f"③ 같은 크기 대비\n(비용 후, 각 {base:.1%})", lambda m: m["같은 크기 대비"] - base * m["회전"])]
@@ -268,11 +293,11 @@ def dm_tab():
 
     # 4. 같은 크기 대비 누적 초과수익
     st.subheader("같은 크기 대비 누적 초과수익 (%p, 월 초과수익 단순 합)")
-    cost = st.radio("비용 (매수·매도 각)", rdm.COSTS, index=rdm.COSTS.index(base), horizontal=True,
+    cost = st.radio("비용 (매수·매도 각)", DM_COSTS, index=DM_COSTS.index(base), horizontal=True,
                     format_func=lambda c: f"{c:.1%}")
     allm = pd.concat([months[dev], months[test]])
     cum = pd.DataFrame({"비용 전": allm["같은 크기 대비"].cumsum() * 100,
-                        f"비용 후 (각 {cost:.1%})": rdm.net(allm.rename(columns={"같은 크기 대비": "초과"}), cost).cumsum() * 100})
+                        f"비용 후 (각 {cost:.1%})": (allm["같은 크기 대비"] - cost * allm["회전"]).cumsum() * 100})
     cum.index = pd.to_datetime(cum.index)
     long = cum.rename_axis("월말").reset_index().melt("월말", var_name="구분", value_name="누적")
     lines = alt.Chart(long).mark_line().encode(
@@ -299,6 +324,46 @@ def dm_tab():
     st.markdown("**한계**" + DM_LIMITS)
 
 
+def screening_full():
+    df, day, counts = screening_universe()
+    st.caption(f"데이터 기준일: PBR {day} (`{latest_kospi_csv()}`), 재무는 `{FUNDAMENTALS_CSV}` (DART TTM)")
+    c1, c2 = st.columns(2)
+    pbr_pct = c1.slider("PBR 하위 %", 5, 100, 30, 5, help=PBR_HELP)
+    roe_pct = c2.slider("3년 평균 ROE 상위 %", 5, 100, 30, 5, help=ROE_HELP)
+    c1.caption(PBR_HELP.replace("PBR(", "**PBR**(", 1))
+    c2.caption(ROE_HELP.replace("ROE(", "**ROE**(", 1))
+    picked, n_low, pbr_limit, roe_limit = screen(df, pbr_pct / 100, roe_pct / 100)
+    q1, q2 = st.columns([2, 3])
+    query = q1.text_input("회사명 검색", "")
+    decline_view = q2.radio("📉 이익 감소 종목", ["모두 보기", "📉만 보기", "📉 숨기기"], horizontal=True, help=DECLINE_HELP)
+    shown = picked[picked["회사명"].str.contains(query, case=False, regex=False)] if query else picked
+    if decline_view == "📉만 보기":
+        shown = shown[shown["이익 감소"]]
+    elif decline_view == "📉 숨기기":
+        shown = shown[~shown["이익 감소"]]
+    n_flag = int((picked["일회성 의심"] != "").sum())
+    n_decline = int(picked["이익 감소"].sum())
+    st.markdown(
+        f"대상 {counts['대상']}개 (금융업·적자 제외) → PBR 하위 {pbr_pct}% **{n_low}개** (PBR {pbr_limit:g} 이하) "
+        f"→ 3년 평균 ROE 상위 {roe_pct}% **{len(picked)}개** (ROE {roe_limit:g}% 이상), 일회성 의심 {n_flag}개, 📉 이익 감소 {n_decline}개"
+        + (f" · 보이는 종목 {len(shown)}개" if len(shown) != len(picked) else ""))
+    view = shown[["순위", "종목코드", "회사명", "PBR", "3년 평균 ROE(%)", "최근 1년 ROE(%)", "이익 감소",
+                  "TTM PER", "KRX PER", "시가총액(보통주+우선주)", "일회성 의심"]].copy()
+    view["시가총액(억원)"] = (view.pop("시가총액(보통주+우선주)") / 1e8).round(0).astype(int)
+    view["이익 감소"] = view["이익 감소"].map(lambda v: "📉 이익 감소" if v else "")
+    view["일회성 의심"] = view["일회성 의심"].map(lambda v: "⚠️ 의심" if v else "")
+    num = lambda h=None: st.column_config.NumberColumn(help=h, format="%.2f")  # noqa: E731
+    st.dataframe(view, hide_index=True, width="stretch",
+                 column_config={"PBR": num(PBR_HELP), "3년 평균 ROE(%)": num(ROE_HELP),
+                                "최근 1년 ROE(%)": num(RECENT_ROE_HELP), "TTM PER": num(), "KRX PER": num(),
+                                "시가총액(억원)": st.column_config.NumberColumn(format="localized"),
+                                "이익 감소": st.column_config.TextColumn(help=DECLINE_HELP),
+                                "일회성 의심": st.column_config.TextColumn(help=ONEOFF_HELP)})
+    st.caption(RECENT_ROE_HELP)
+    st.caption(DECLINE_HELP)
+    st.caption(ONEOFF_HELP)
+
+
 def main():
     st.set_page_config(page_title="한국 주식 퀀트 대시보드", layout="wide")
     st.title("한국 주식 퀀트 대시보드")
@@ -306,43 +371,10 @@ def main():
     tab1, tab2, tab3 = st.tabs(["스크리닝", "백테스트", "딥 모멘텀"])
 
     with tab1:
-        df, day, counts = screening_universe()
-        st.caption(f"데이터 기준일: PBR {day} (`{latest_kospi_csv()}`), 재무는 `{FUNDAMENTALS_CSV}` (DART TTM)")
-        c1, c2 = st.columns(2)
-        pbr_pct = c1.slider("PBR 하위 %", 5, 100, 30, 5, help=PBR_HELP)
-        roe_pct = c2.slider("3년 평균 ROE 상위 %", 5, 100, 30, 5, help=ROE_HELP)
-        c1.caption(PBR_HELP.replace("PBR(", "**PBR**(", 1))
-        c2.caption(ROE_HELP.replace("ROE(", "**ROE**(", 1))
-        picked, n_low, pbr_limit, roe_limit = screen(df, pbr_pct / 100, roe_pct / 100)
-        q1, q2 = st.columns([2, 3])
-        query = q1.text_input("회사명 검색", "")
-        decline_view = q2.radio("📉 이익 감소 종목", ["모두 보기", "📉만 보기", "📉 숨기기"], horizontal=True, help=DECLINE_HELP)
-        shown = picked[picked["회사명"].str.contains(query, case=False, regex=False)] if query else picked
-        if decline_view == "📉만 보기":
-            shown = shown[shown["이익 감소"]]
-        elif decline_view == "📉 숨기기":
-            shown = shown[~shown["이익 감소"]]
-        n_flag = int((picked["일회성 의심"] != "").sum())
-        n_decline = int(picked["이익 감소"].sum())
-        st.markdown(
-            f"대상 {counts['대상']}개 (금융업·적자 제외) → PBR 하위 {pbr_pct}% **{n_low}개** (PBR {pbr_limit:g} 이하) "
-            f"→ 3년 평균 ROE 상위 {roe_pct}% **{len(picked)}개** (ROE {roe_limit:g}% 이상), 일회성 의심 {n_flag}개, 📉 이익 감소 {n_decline}개"
-            + (f" · 보이는 종목 {len(shown)}개" if len(shown) != len(picked) else ""))
-        view = shown[["순위", "종목코드", "회사명", "PBR", "3년 평균 ROE(%)", "최근 1년 ROE(%)", "이익 감소",
-                      "TTM PER", "KRX PER", "시가총액(보통주+우선주)", "일회성 의심"]].copy()
-        view["시가총액(억원)"] = (view.pop("시가총액(보통주+우선주)") / 1e8).round(0).astype(int)
-        view["이익 감소"] = view["이익 감소"].map(lambda v: "📉 이익 감소" if v else "")
-        view["일회성 의심"] = view["일회성 의심"].map(lambda v: "⚠️ 의심" if v else "")
-        num = lambda h=None: st.column_config.NumberColumn(help=h, format="%.2f")  # noqa: E731
-        st.dataframe(view, hide_index=True, width="stretch",
-                     column_config={"PBR": num(PBR_HELP), "3년 평균 ROE(%)": num(ROE_HELP),
-                                    "최근 1년 ROE(%)": num(RECENT_ROE_HELP), "TTM PER": num(), "KRX PER": num(),
-                                    "시가총액(억원)": st.column_config.NumberColumn(format="localized"),
-                                    "이익 감소": st.column_config.TextColumn(help=DECLINE_HELP),
-                                    "일회성 의심": st.column_config.TextColumn(help=ONEOFF_HELP)})
-        st.caption(RECENT_ROE_HELP)
-        st.caption(DECLINE_HELP)
-        st.caption(ONEOFF_HELP)
+        if latest_kospi_csv() and os.path.exists(FUNDAMENTALS_CSV) and os.path.exists(FINANCIALS_CSV):
+            screening_full()
+        else:
+            screening_fallback()
 
     with tab2:
         table, ends = yearly_returns()

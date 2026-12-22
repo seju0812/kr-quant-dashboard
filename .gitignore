@@ -23,3 +23,7 @@ ecos_cache/
 
 # KRX·네이버 시세 캐시 (backtest.py가 만듦)
 krx_cache/
+
+# 공개해도 되는 요약 CSV (원본 시세 아님): 백테스트 연도별 요약, make_public_data.py 결과
+!backtest_yearly*.csv
+!public_data/*.csv
