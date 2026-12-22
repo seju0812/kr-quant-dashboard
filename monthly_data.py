@@ -3,6 +3,7 @@
   .venv/bin/python monthly_data.py --plan   # 월말 종목 목록만 받고, 종가를 몇 개 더 받아야 하는지 센다
   .venv/bin/python monthly_data.py          # 전부 받아서 monthly_prices.csv, monthly_features.csv 저장
   KRX_ID= KRX_PW= .venv/bin/python monthly_data.py --volumes  # 이미 만든 CSV의 종목 일별 거래량만 캐시에 받기 (로그인 없이)
+  .venv/bin/python monthly_data.py --market kosdaq  # 코스닥: monthly_*_kosdaq.csv, 캐시 naverv_kosdaq_*·marketcap_KOSDAQ_*
 
 기간: START_MONTH ~ END_MONTH 매월 마지막 거래일(월말).
 종목: 그 월말에 KOSPI에 상장돼 있던 종목 전부 (우선주 포함, 나중에 상장폐지된 종목도 그때는 포함 → 생존편향 방지).
@@ -62,10 +63,23 @@ MAX_TRIES = 3
 SECONDS_PER_TICKER = (1.0, 3.0)  # 예상 시간: 종목당 요청 1번, 빠를 때 ~ 느릴 때
 EXTREME_LOW, EXTREME_HIGH = -0.70, 2.00
 MISSING_CSV = "monthly_missing.csv"
+MARKET = "KOSPI"
+CACHE_PREFIX = "naverv_"        # 네이버 일별 캐시 이름 앞부분 (코스닥: naverv_kosdaq_)
+CALENDAR_PREFIX = "naverv_"     # 월말 달력(삼성전자)은 늘 KOSPI 캐시
 EXTREMES_CSV = "monthly_extremes.csv"
 
 
-def daily_rows(ticker, start=HISTORY_START, end=END_DAY):
+def configure(market):
+    """--market kosdaq이면 결과 파일·네이버 캐시 이름에 kosdaq을 붙인다 (KOSPI 파일·캐시는 그대로)."""
+    global MARKET, CACHE_PREFIX, PRICES_CSV, FEATURES_CSV, MISSING_CSV, EXTREMES_CSV
+    MARKET = market.upper()
+    if MARKET == "KOSDAQ":
+        CACHE_PREFIX = "naverv_kosdaq_"
+        PRICES_CSV, FEATURES_CSV = "monthly_prices_kosdaq.csv", "monthly_features_kosdaq.csv"
+        MISSING_CSV, EXTREMES_CSV = "monthly_missing_kosdaq.csv", "monthly_extremes_kosdaq.csv"
+
+
+def daily_rows(ticker, start=HISTORY_START, end=END_DAY, prefix=None):
     """네이버 일별 [[YYYYMMDD, 수정종가, 거래량], ...]. krx_cache/naverv_*.json.gz에 저장 (빈 결과는 저장 안 함 → 다음에 재시도).
 
     응답은 [['날짜', '시가', '고가', '저가', '종가', '거래량', ...], ["20081201", ...], ...] 모양의 파이썬 리터럴 글자.
@@ -86,7 +100,7 @@ def daily_rows(ticker, start=HISTORY_START, end=END_DAY):
                 if attempt == MAX_TRIES - 1:
                     raise
                 time.sleep(2 + attempt * 3)
-    return bt.cached(f"naverv_{ticker}_{start}_{end}", fetch)
+    return bt.cached(f"{prefix or CACHE_PREFIX}{ticker}_{start}_{end}", fetch)
 
 
 def adjusted_closes(ticker, start=HISTORY_START, end=END_DAY):
@@ -101,13 +115,13 @@ def month_of(day):
 def month_ends():
     """HISTORY_START ~ END_DAY 각 달의 마지막 거래일 {YYYYMM: YYYYMMDD} (삼성전자 거래일 기준)."""
     ends = {}
-    for day, _ in adjusted_closes(CALENDAR_TICKER):
+    for day, _, _ in daily_rows(CALENDAR_TICKER, prefix=CALENDAR_PREFIX):  # 달력은 시장과 상관없이 KOSPI 캐시
         ends[month_of(day)] = day  # 날짜순이라 마지막 값이 그 달 마지막 거래일
     return ends
 
 
 def series_path(ticker):
-    return os.path.join(bt.KRX_CACHE, f"naverv_{ticker}_{HISTORY_START}_{END_DAY}.json.gz")
+    return os.path.join(bt.KRX_CACHE, f"{CACHE_PREFIX}{ticker}_{HISTORY_START}_{END_DAY}.json.gz")
 
 
 def monthly_last(series):
@@ -132,7 +146,10 @@ def main():
     parser.add_argument("--volumes", action="store_true",
                         help=f"{PRICES_CSV}의 종목 전부 네이버 일별 종가·거래량을 받아 캐시만 채우고 끝 (KRX 필요 없음, CSV 안 건드림)")
     parser.add_argument("--test", metavar="종목코드", help="그 종목 하나만 받아 월말 종가 몇 개를 보여 주고 끝")
+    parser.add_argument("--market", choices=["kospi", "kosdaq"], default="kospi",
+                        help="kosdaq: 파일 monthly_*_kosdaq.csv, 캐시 naverv_kosdaq_*, 종목·시총 marketcap_KOSDAQ_* (KOSPI 것은 안 건드림)")
     args = parser.parse_args()
+    configure(args.market)
     sys.stdout.reconfigure(line_buffering=True)
     socket.setdefaulttimeout(bt.REQUEST_TIMEOUT)
     bt.set_request_timeout(bt.REQUEST_TIMEOUT)  # requests는 timeout=None을 직접 넘겨서 socket 기본값을 무시한다
@@ -172,7 +189,7 @@ def main():
     # 1) 월말마다 KOSPI 상장 종목과 시가총액 (KRX, 달마다 1번 호출, 캐시)
     listed = {}
     for i, m in enumerate(out_months, 1):
-        listed[m] = bt.market_caps(ends[m])     # {종목코드: [종가, 시가총액, 상장주식수]}
+        listed[m] = bt.market_caps(ends[m], MARKET)     # {종목코드: [종가, 시가총액, 상장주식수]}
         if i % 24 == 0 or i == len(out_months):
             print(f"  종목 목록 [{i}/{len(out_months)}] {time.time() - started:.0f}초")
     tickers = sorted({t for caps in listed.values() for t in caps})

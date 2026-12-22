@@ -269,17 +269,17 @@ def listed_tickers(date, market):
     return data
 
 
-def market_caps(date):
-    """그날 KOSPI 종목별 {코드: [종가, 시가총액, 상장주식수]}."""
+def market_caps(date, market="KOSPI"):
+    """그날 market(KOSPI/KOSDAQ) 종목별 {코드: [종가, 시가총액, 상장주식수]}."""
     def fetch():
-        df = stock.get_market_cap(date, market="KOSPI")
+        df = stock.get_market_cap(date, market=market)
         return {t: [float(r["종가"]), float(r["시가총액"]), float(r["상장주식수"])] for t, r in df.iterrows()}
     try:
-        data = cached(f"marketcap_KOSPI_{date}", fetch)
+        data = cached(f"marketcap_{market}_{date}", fetch)
     except Exception:
         data = None
     if not data:
-        raise need_login(f"{date} 시가총액")
+        raise need_login(f"{date} {market} 시가총액")
     return data
 
 
