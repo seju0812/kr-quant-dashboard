@@ -2,6 +2,7 @@
 
   .venv/bin/python monthly_data.py --plan   # 월말 종목 목록만 받고, 종가를 몇 개 더 받아야 하는지 센다
   .venv/bin/python monthly_data.py          # 전부 받아서 monthly_prices.csv, monthly_features.csv 저장
+  KRX_ID= KRX_PW= .venv/bin/python monthly_data.py --volumes  # 이미 만든 CSV의 종목 일별 거래량만 캐시에 받기 (로그인 없이)
 
 기간: START_MONTH ~ END_MONTH 매월 마지막 거래일(월말).
 종목: 그 월말에 KOSPI에 상장돼 있던 종목 전부 (우선주 포함, 나중에 상장폐지된 종목도 그때는 포함 → 생존편향 방지).
@@ -64,10 +65,12 @@ MISSING_CSV = "monthly_missing.csv"
 EXTREMES_CSV = "monthly_extremes.csv"
 
 
-def adjusted_closes(ticker, start=HISTORY_START, end=END_DAY):
-    """네이버 수정종가 [[YYYYMMDD, 종가], ...]. krx_cache/naver_*.json.gz에 저장 (빈 결과는 저장 안 함 → 다음에 재시도).
+def daily_rows(ticker, start=HISTORY_START, end=END_DAY):
+    """네이버 일별 [[YYYYMMDD, 수정종가, 거래량], ...]. krx_cache/naverv_*.json.gz에 저장 (빈 결과는 저장 안 함 → 다음에 재시도).
 
-    응답은 [['날짜', '시가', '고가', '저가', '종가', ...], ["20081201", ...], ...] 모양의 파이썬 리터럴 글자.
+    응답은 [['날짜', '시가', '고가', '저가', '종가', '거래량', ...], ["20081201", ...], ...] 모양의 파이썬 리터럴 글자.
+    거래정지일도 '시가·고가·저가 0, 거래량 0, 종가 = 직전 종가'인 행으로 들어 있다 → 거래량 0이면 그날 정지(거래 없음).
+    (처음 버전은 naver_*.json.gz에 날짜·종가만 저장했다. clean_data.py가 두 캐시의 종가가 같은지 확인한다)
     """
     def fetch():
         params = dict(symbol=ticker, requestType=1, startTime=start, endTime=end, timeframe="day")
@@ -76,14 +79,19 @@ def adjusted_closes(ticker, start=HISTORY_START, end=END_DAY):
                 r = requests.get(NAVER_URL, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=bt.REQUEST_TIMEOUT)
                 r.raise_for_status()
                 rows = ast.literal_eval(r.text.strip())
-                assert rows and rows[0][4] == "종가", f"응답 모양이 다름: {r.text[:80]!r}"
+                assert rows and rows[0][4] == "종가" and rows[0][5] == "거래량", f"응답 모양이 다름: {r.text[:80]!r}"
                 time.sleep(NAVER_PAUSE)
-                return sorted([str(x[0]), float(x[4])] for x in rows[1:] if x[4] and float(x[4]) > 0)
+                return sorted([str(x[0]), float(x[4]), int(x[5] or 0)] for x in rows[1:] if x[4] and float(x[4]) > 0)
             except Exception:  # 응답 없음(30초)·끊김·이상한 응답 → 쉬었다가 다시
                 if attempt == MAX_TRIES - 1:
                     raise
                 time.sleep(2 + attempt * 3)
-    return bt.cached(f"naver_{ticker}_{start}_{end}", fetch)
+    return bt.cached(f"naverv_{ticker}_{start}_{end}", fetch)
+
+
+def adjusted_closes(ticker, start=HISTORY_START, end=END_DAY):
+    """네이버 수정종가 [[YYYYMMDD, 종가], ...] (daily_rows에서 거래량을 뺀 것)."""
+    return [[d, c] for d, c, _ in daily_rows(ticker, start, end)]
 
 
 def month_of(day):
@@ -99,7 +107,7 @@ def month_ends():
 
 
 def series_path(ticker):
-    return os.path.join(bt.KRX_CACHE, f"naver_{ticker}_{HISTORY_START}_{END_DAY}.json.gz")
+    return os.path.join(bt.KRX_CACHE, f"naverv_{ticker}_{HISTORY_START}_{END_DAY}.json.gz")
 
 
 def monthly_last(series):
@@ -121,12 +129,29 @@ def price_at(last, months, i):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan", action="store_true", help="월말 종목 목록만 받고 남은 다운로드 수와 예상 시간만 출력")
+    parser.add_argument("--volumes", action="store_true",
+                        help=f"{PRICES_CSV}의 종목 전부 네이버 일별 종가·거래량을 받아 캐시만 채우고 끝 (KRX 필요 없음, CSV 안 건드림)")
     parser.add_argument("--test", metavar="종목코드", help="그 종목 하나만 받아 월말 종가 몇 개를 보여 주고 끝")
     args = parser.parse_args()
     sys.stdout.reconfigure(line_buffering=True)
     socket.setdefaulttimeout(bt.REQUEST_TIMEOUT)
     bt.set_request_timeout(bt.REQUEST_TIMEOUT)  # requests는 timeout=None을 직접 넘겨서 socket 기본값을 무시한다
     started = time.time()
+
+    if args.volumes:
+        tickers = sorted(set(pd.read_csv(PRICES_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")["종목코드"]))
+        failed = []
+        for i, t in enumerate(tickers, 1):
+            try:
+                if not daily_rows(t):
+                    failed.append(t)
+            except Exception as e:
+                print(f"  {t} 실패: {type(e).__name__} {str(e)[:80]}")
+                failed.append(t)
+            if i % 100 == 0 or i == len(tickers):
+                print(f"  거래량 [{i}/{len(tickers)}] {time.time() - started:.0f}초, 못 받음 {len(failed)}개")
+        print("못 받은 종목:", ", ".join(failed) or "없음")
+        return
 
     if args.test:
         t0 = time.time()
