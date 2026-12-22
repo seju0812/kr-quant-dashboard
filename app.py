@@ -30,7 +30,11 @@ YEARLY = {  # 전략 이름: (파일, 열)
 DEFAULT_SHOWN = ["value (저PBR+고ROE)", "후보 전체", "KOSPI", "예금"]
 
 PBR_HELP = "PBR(주가순자산비율) = 주가 ÷ 주당 순자산. 1보다 낮으면 회사 장부상 순자산보다 싸게 거래된다는 뜻입니다."
-ROE_HELP = "ROE(자기자본이익률) = 순이익 ÷ 자기자본. 주주 돈으로 1년에 몇 %를 벌었는지입니다. 여기선 최근 3년 평균."
+ROE_HELP = "ROE(자기자본이익률) = 순이익 ÷ 자기자본. 주주 돈으로 1년에 몇 %를 벌었는지입니다. 순위는 최근 3년 평균으로 매깁니다."
+RECENT_ROE_HELP = ("최근 1년 ROE = TTM(최근 4분기) 순이익 ÷ 자기자본. fundamentals.csv에 자기자본이 없어서 "
+                   "PBR ÷ TTM PER × 100으로 구한 근사값입니다 (PBR ÷ PER = 순이익 ÷ 순자산).")
+DECLINE_HELP = "📉 이익 감소: 최근 1년 ROE(근사값)가 3년 평균 ROE의 절반보다 낮은 종목. 순위·선별에는 영향 없는 표시입니다."
+DECLINE_RATIO = 0.5
 ONEOFF_HELP = ("일회성 의심: TTM PER과 KRX PER이 2배 이상 차이 나거나, 3년 평균 ROE는 마이너스인데 최근 흑자인 경우. "
                "최근 실적이 크게 바뀌었으니 공시를 확인해 보라는 표시일 뿐, 종목을 빼지는 않습니다.")
 
@@ -76,6 +80,8 @@ def screening_universe():
     df = df[(df["PBR"] > 0) & df["3년 평균 ROE(%)"].notna()]
     counts["대상"] = len(df)
     df["일회성 의심"] = df["일회성 의심"].fillna("")
+    df["최근 1년 ROE(%)"] = df["PBR"] / df["TTM PER"] * 100   # 근사값 (자기자본 열이 없음)
+    df["이익 감소"] = df["최근 1년 ROE(%)"] < df["3년 평균 ROE(%)"] * DECLINE_RATIO
     day = kospi["날짜"].iloc[0]
     return df, f"{day[:4]}-{day[4:6]}-{day[6:]}", counts
 
@@ -110,8 +116,8 @@ def cumulative(table):
 
 
 def main():
-    st.set_page_config(page_title="저PBR·고ROE 학습 대시보드", layout="wide")
-    st.title("저PBR·고ROE 스크리닝과 10년 백테스트")
+    st.set_page_config(page_title="코스피 가치투자 대시보드", layout="wide")
+    st.title("코스피 가치투자 대시보드")
     tab1, tab2 = st.tabs(["스크리닝", "백테스트"])
 
     with tab1:
@@ -120,24 +126,37 @@ def main():
         c1, c2 = st.columns(2)
         pbr_pct = c1.slider("PBR 하위 %", 5, 100, 30, 5, help=PBR_HELP)
         roe_pct = c2.slider("3년 평균 ROE 상위 %", 5, 100, 30, 5, help=ROE_HELP)
-        c1.caption("**PBR**: " + PBR_HELP)
-        c2.caption("**ROE**: " + ROE_HELP)
+        c1.caption(PBR_HELP.replace("PBR(", "**PBR**(", 1))
+        c2.caption(ROE_HELP.replace("ROE(", "**ROE**(", 1))
         picked, n_low, pbr_limit, roe_limit = screen(df, pbr_pct / 100, roe_pct / 100)
-        query = st.text_input("회사명 검색", "")
+        q1, q2 = st.columns([2, 3])
+        query = q1.text_input("회사명 검색", "")
+        decline_view = q2.radio("📉 이익 감소 종목", ["모두 보기", "📉만 보기", "📉 숨기기"], horizontal=True, help=DECLINE_HELP)
         shown = picked[picked["회사명"].str.contains(query, case=False, regex=False)] if query else picked
+        if decline_view == "📉만 보기":
+            shown = shown[shown["이익 감소"]]
+        elif decline_view == "📉 숨기기":
+            shown = shown[~shown["이익 감소"]]
         n_flag = int((picked["일회성 의심"] != "").sum())
+        n_decline = int(picked["이익 감소"].sum())
         st.markdown(
             f"대상 {counts['대상']}개 (금융업·적자 제외) → PBR 하위 {pbr_pct}% **{n_low}개** (PBR {pbr_limit:g} 이하) "
-            f"→ 3년 평균 ROE 상위 {roe_pct}% **{len(picked)}개** (ROE {roe_limit:g}% 이상), 일회성 의심 {n_flag}개"
-            + (f" · 검색 결과 {len(shown)}개" if query else ""))
-        view = shown[["순위", "종목코드", "회사명", "PBR", "3년 평균 ROE(%)", "TTM PER", "KRX PER",
-                      "시가총액(보통주+우선주)", "일회성 의심"]].copy()
+            f"→ 3년 평균 ROE 상위 {roe_pct}% **{len(picked)}개** (ROE {roe_limit:g}% 이상), 일회성 의심 {n_flag}개, 📉 이익 감소 {n_decline}개"
+            + (f" · 보이는 종목 {len(shown)}개" if len(shown) != len(picked) else ""))
+        view = shown[["순위", "종목코드", "회사명", "PBR", "3년 평균 ROE(%)", "최근 1년 ROE(%)", "이익 감소",
+                      "TTM PER", "KRX PER", "시가총액(보통주+우선주)", "일회성 의심"]].copy()
         view["시가총액(억원)"] = (view.pop("시가총액(보통주+우선주)") / 1e8).round(0).astype(int)
+        view["이익 감소"] = view["이익 감소"].map(lambda v: "📉 이익 감소" if v else "")
         view["일회성 의심"] = view["일회성 의심"].map(lambda v: "⚠️ 의심" if v else "")
+        num = lambda h=None: st.column_config.NumberColumn(help=h, format="%.2f")  # noqa: E731
         st.dataframe(view, hide_index=True, width="stretch",
-                     column_config={"PBR": st.column_config.NumberColumn(help=PBR_HELP, format="%.2f"),
-                                    "3년 평균 ROE(%)": st.column_config.NumberColumn(help=ROE_HELP, format="%.2f"),
+                     column_config={"PBR": num(PBR_HELP), "3년 평균 ROE(%)": num(ROE_HELP),
+                                    "최근 1년 ROE(%)": num(RECENT_ROE_HELP), "TTM PER": num(), "KRX PER": num(),
+                                    "시가총액(억원)": st.column_config.NumberColumn(format="localized"),
+                                    "이익 감소": st.column_config.TextColumn(help=DECLINE_HELP),
                                     "일회성 의심": st.column_config.TextColumn(help=ONEOFF_HELP)})
+        st.caption(RECENT_ROE_HELP)
+        st.caption(DECLINE_HELP)
         st.caption(ONEOFF_HELP)
 
     with tab2:
