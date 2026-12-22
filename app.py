@@ -6,6 +6,8 @@
 (그래서 ttm·backtest·pykrx를 import하지 않는다. pykrx는 import만으로 KRX에 로그인한다).
   스크리닝: fundamentals.csv + kospi_YYYYMMDD.csv(PBR) − financials.csv(금융업), screen.py와 같은 순서·경계 규칙
   백테스트: backtest_yearly*.csv
+  딥 모멘텀: 저장된 예측 replicate_dm_predictions_all.csv(개발 2014–2020) + test_dm_predictions_all.csv(테스트),
+            시총은 monthly_prices*.csv. 재학습하지 않고, 계산은 robustness_dm.py 함수(portfolio, net)를 그대로 쓴다.
 """
 import glob
 import math
@@ -15,6 +17,10 @@ import re
 import altair as alt
 import pandas as pd
 import streamlit as st
+
+import robustness_dm as rdm
+from model_xgb import TEST_START, decile_returns, month_decile
+from walkforward import t_value
 
 FUNDAMENTALS_CSV = "fundamentals.csv"
 FINANCIALS_CSV = "financials.csv"
@@ -153,10 +159,151 @@ def cumulative_chart(cum, years, dates):
     return (zero + lines + labels).properties(height=430)
 
 
+# ---------- 딥 모멘텀 (저장된 예측만 읽음) ----------
+
+DM_FILES = {"개발 (2014–2020)": rdm.ALL_PRED_CSV, "테스트 (2021–2026)": rdm.TEST_PRED_CSV}
+DM_NEEDED = [rdm.ALL_PRED_CSV, rdm.TEST_PRED_CSV, rdm.PRICES_CSV, rdm.PRICES_KOSDAQ_CSV]
+DM_COLORS = {"개발 (2014–2020)": "#7f8c99", "테스트 (2021–2026)": "#d62728"}
+DM_TERMS = """
+- **점수 10등급:** 모델이 매달 종목마다 낸 점수를 그달 안에서 10등급으로 나눈 것(1 = 가장 낮음, 10 = 가장 높음).
+- **상위 10%:** 점수 10등급 종목을 동일 비중으로 한 달 보유한다고 본 가상 포트폴리오.
+- **초과수익:** 상위 10% 수익률에서 비교 기준 수익률을 뺀 값(월 평균, %p).
+  - 전 종목 대비: 그달 예측한 전 종목의 평균과 비교.
+  - 같은 크기 대비: 산 종목마다 같은 달·같은 시가총액 10분위 종목 평균을 빼서 비교. 작은 종목이 많이 올라서 생긴 효과를 뺀다.
+- **비용:** 매달 새로 산 비율과 판 비율에 각각 비용률(매수·매도 각 0.3% 등)을 곱해 뺀 것.
+- **t값:** 월 초과수익 평균 ÷ (표준편차 ÷ √개월 수). 대략 2 이상이면 우연으로 보기 어렵다고 본다.
+- **개발 / 테스트:** 개발은 설정을 정하며 본 구간(예측 월말 2013-12 – 2020-11), 테스트는 설정을 고정한 뒤 한 번만 연 구간(2020-12 – 2026-10).
+- **결론 보류:** 계획(`TEST_PLAN.md`)의 판정 규칙. 같은 크기 대비 비용 전이 t ≥ 2면 재현됨, 평균 > 0이지만 t < 2면 결론 보류, 평균 ≤ 0이면 재현 실패.
+"""
+DM_LIMITS = """
+- **소형주 쏠림:** 상위 10%가 작은 종목에 몰립니다(산 종목 평균 시총 10분위: 개발 3.75, 테스트 2.39). 전 종목 대비 초과의 상당 부분이 크기 효과입니다.
+- **비용 후 유의하지 않음:** 같은 크기 대비 초과는 비용(각 0.3%)을 빼면 개발·테스트 모두 0과 구분되지 않습니다(t 0.69, 0.33).
+- **배당 미포함:** 수익률은 월말 종가 기준이고 배당은 넣지 않았습니다.
+"""
+
+
+@st.cache_data
+def dm_months():
+    """{구간: 달별 표}, {구간: 점수 10분위 평균 수익률(%)}, {구간: 산 종목 평균 시총 10분위}.
+
+    robustness_dm.py main()과 같은 준비(시총 붙이기, 그달 시총·점수 10분위, 같은 크기 평균) 뒤 portfolio()."""
+    caps = pd.concat([pd.read_csv(f, dtype={"종목코드": str}, encoding="utf-8-sig", usecols=["월말", "종목코드", "시가총액"])
+                      for f in (rdm.PRICES_CSV, rdm.PRICES_KOSDAQ_CSV)], ignore_index=True)
+    months, deciles, cap_dec = {}, {}, {}
+    for name, path in DM_FILES.items():
+        p = pd.read_csv(path, dtype={"종목코드": str}, encoding="utf-8-sig")
+        p = p[p["월말"] >= TEST_START] if path == rdm.TEST_PRED_CSV else p[p["월말"] < TEST_START]
+        p = p.merge(caps, on=["월말", "종목코드"], how="left", validate="one_to_one")
+        assert p["시가총액"].notna().all()
+        p["cap_dec"] = month_decile(p, "시가총액")
+        p["s_dec"] = month_decile(p, "score")
+        p["size_mean"] = p.groupby(["월말", "cap_dec"])["next_ret"].transform("mean")
+        top = lambda g: g[g["s_dec"] == 10]  # noqa: E731
+        model = rdm.portfolio(p, top, lambda g, sel: g["next_ret"].mean())
+        size_adj = rdm.portfolio(p, top, lambda g, sel: sel["size_mean"])
+        months[name] = pd.DataFrame({"전 종목 대비": model["초과"], "같은 크기 대비": size_adj["초과"],
+                                     "회전": size_adj["회전"]})
+        deciles[name] = decile_returns(p, "score")
+        cap_dec[name] = p.loc[p["s_dec"] == 10, "cap_dec"].mean()
+    return months, deciles, cap_dec
+
+
+def dm_tab():
+    missing = [f for f in DM_NEEDED if not os.path.exists(f)]
+    if missing:
+        st.info("딥 모멘텀 결과 파일이 없어 이 탭을 그릴 수 없습니다: " + ", ".join(f"`{f}`" for f in missing)
+                + ". 이 앱은 저장된 예측만 읽고 학습하지 않습니다. 파일을 만드는 방법은 README의 \"딥 모멘텀\" 절을 보세요.")
+        return
+    months, deciles, cap_dec = dm_months()
+    dev, test = DM_FILES
+
+    # 1. 판정 카드
+    x = months[test]["같은 크기 대비"]
+    mean, tm = x.mean(), t_value(x)
+    verdict = "재현됨" if tm >= rdm.PASS_T else "결론 보류" if mean > 0 else "재현 실패"
+    with st.container(border=True):
+        st.markdown(f"### 테스트 판정: {verdict}")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("같은 크기 대비 초과수익 (비용 전, 월)", f"{mean * 100:+.2f}%p")
+        c2.metric("t값", f"{tm:.2f}", help="2 이상이면 재현됨으로 보기로 미리 정했습니다.")
+        c3.metric("기간", f"{len(x)}개월", help=f"월말 {x.index.min()[:7]} – {x.index.max()[:7]}")
+        st.caption("미리 정한 계획(`TEST_PLAN.md`)대로 설정을 고정하고 테스트 기간을 한 번만 실행했습니다.")
+
+    # 2. 점수 10등급별 다음 달 평균 수익률
+    st.subheader("점수 10등급별 다음 달 평균 수익률 (%)")
+    d = pd.concat([s.rename("수익률").rename_axis("등급").reset_index().assign(구간=k) for k, s in deciles.items()])
+    dm_scale = alt.Scale(domain=list(DM_COLORS), range=list(DM_COLORS.values()))
+    color = alt.Color("구간:N", scale=dm_scale,
+                      legend=alt.Legend(orient="top", title=None))
+    st.altair_chart(alt.Chart(d).mark_bar().encode(
+        x=alt.X("등급:O", title="점수 등급 (1 = 가장 낮음, 10 = 가장 높음)", axis=alt.Axis(labelAngle=0)),
+        xOffset="구간:N", y=alt.Y("수익률:Q", title="다음 달 평균 수익률 (%)"), color=color,
+        tooltip=["구간", "등급", alt.Tooltip("수익률:Q", format="+.2f")]).properties(height=320), width="stretch")
+    st.caption("10−1 (10등급 − 1등급): " + ", ".join(f"{k} {s[10] - s[1]:+.2f}%p" for k, s in deciles.items())
+               + ". 달마다 등급 평균을 낸 뒤 달 평균.")
+
+    # 3. 상위 10% 초과수익이 줄어드는 과정
+    st.subheader("상위 10%의 월 초과수익이 줄어드는 과정")
+    base = rdm.BASE_COST
+    steps = [("① 전 종목 대비\n(비용 전)", lambda m: m["전 종목 대비"]),
+             ("② 같은 크기 대비\n(비용 전)", lambda m: m["같은 크기 대비"]),
+             (f"③ 같은 크기 대비\n(비용 후, 각 {base:.1%})", lambda m: m["같은 크기 대비"] - base * m["회전"])]
+    rows = []
+    for name, m in months.items():
+        for i, (label, f) in enumerate(steps):
+            v = f(m)
+            rows.append({"단계": label.replace("\n", " "), "순서": i, "구간": name, "초과": v.mean() * 100, "t": t_value(v)})
+    w = pd.DataFrame(rows)
+    w["글자"] = w.apply(lambda r: f"{r['초과']:+.2f} (t {r['t']:.2f})", axis=1)
+    order = [lab.replace("\n", " ") for lab, _ in steps]
+    xs = alt.X("단계:N", sort=order, title=None, axis=alt.Axis(labelAngle=0, labelLimit=220))
+    bars = alt.Chart(w).mark_bar().encode(x=xs, xOffset="구간:N", y=alt.Y("초과:Q", title="월 평균 초과수익 (%p)"),
+                                          color=color, tooltip=["구간", "단계", alt.Tooltip("초과:Q", format="+.2f"),
+                                                                alt.Tooltip("t:Q", format=".2f")])
+    text = alt.Chart(w).mark_text(dy=-9, fontSize=13, fontWeight="bold").encode(   # 막대와 같은 색: 밝은·어두운 화면 모두
+        x=xs, xOffset="구간:N", y="초과:Q", text="글자:N", color=alt.Color("구간:N", scale=dm_scale, legend=None))
+    st.altair_chart((bars + text).properties(height=340), width="stretch")
+    st.caption(f"산 종목 평균 시총 10분위: " + ", ".join(f"{k} {v:.2f}" for k, v in cap_dec.items())
+               + " (1 = 가장 작음). ①→②에서 줄어든 만큼이 작은 종목 효과, ②→③이 거래 비용입니다.")
+
+    # 4. 같은 크기 대비 누적 초과수익
+    st.subheader("같은 크기 대비 누적 초과수익 (%p, 월 초과수익 단순 합)")
+    cost = st.radio("비용 (매수·매도 각)", rdm.COSTS, index=rdm.COSTS.index(base), horizontal=True,
+                    format_func=lambda c: f"{c:.1%}")
+    allm = pd.concat([months[dev], months[test]])
+    cum = pd.DataFrame({"비용 전": allm["같은 크기 대비"].cumsum() * 100,
+                        f"비용 후 (각 {cost:.1%})": rdm.net(allm.rename(columns={"같은 크기 대비": "초과"}), cost).cumsum() * 100})
+    cum.index = pd.to_datetime(cum.index)
+    long = cum.rename_axis("월말").reset_index().melt("월말", var_name="구분", value_name="누적")
+    lines = alt.Chart(long).mark_line().encode(
+        x=alt.X("월말:T", title=None, axis=alt.Axis(format="%Y", tickCount="year")), y=alt.Y("누적:Q", title="누적 초과수익 (%p)"),
+        color=alt.Color("구분:N", scale=alt.Scale(range=["#1f77b4", "#ff7f0e"]), legend=alt.Legend(orient="top", title=None)),
+        tooltip=[alt.Tooltip("월말:T", format="%Y-%m"), "구분", alt.Tooltip("누적:Q", format="+.1f")])
+    border = pd.DataFrame({"월말": [pd.to_datetime(months[test].index.min())], "글자": ["← 개발 | 테스트 →"]})
+    rule = alt.Chart(border).mark_rule(color="#808080", strokeWidth=2, strokeDash=[5, 3]).encode(x="월말:T")
+    label = alt.Chart(border).mark_text(dy=-150, fontSize=13, fontWeight="bold", color="#808080").encode(x="월말:T", text="글자:N")
+    zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#dddddd").encode(y="y:Q")
+    st.altair_chart((zero + lines + rule + label).properties(height=330), width="stretch")
+    rows = []
+    for name, m in months.items():
+        n = m["같은 크기 대비"] - cost * m["회전"]
+        rows.append({"구간": name, "개월": len(m), "비용 전 월 평균(%p)": f"{m['같은 크기 대비'].mean() * 100:+.2f}",
+                     "t(전)": f"{t_value(m['같은 크기 대비']):.2f}",
+                     f"비용 후 (각 {cost:.1%}) 월 평균(%p)": f"{n.mean() * 100:+.2f}", "t(후)": f"{t_value(n):.2f}",
+                     "본전 비용 (각)": f"{m['같은 크기 대비'].mean() / m['회전'].mean():.2%}"})
+    st.dataframe(pd.DataFrame(rows).set_index("구간"), width="stretch")
+
+    # 5. 용어와 한계
+    with st.expander("용어 설명"):
+        st.markdown(DM_TERMS)
+    st.markdown("**한계**" + DM_LIMITS)
+
+
 def main():
-    st.set_page_config(page_title="코스피 가치투자 대시보드", layout="wide")
-    st.title("코스피 가치투자 대시보드")
-    tab1, tab2 = st.tabs(["스크리닝", "백테스트"])
+    st.set_page_config(page_title="한국 주식 퀀트 대시보드", layout="wide")
+    st.title("한국 주식 퀀트 대시보드")
+    st.caption("가치 스크리닝, 10년 백테스트, 딥 모멘텀 논문 재현")
+    tab1, tab2, tab3 = st.tabs(["스크리닝", "백테스트", "딥 모멘텀"])
 
     with tab1:
         df, day, counts = screening_universe()
@@ -204,7 +351,7 @@ def main():
         chosen = st.multiselect("보고 싶은 전략", list(YEARLY), default=DEFAULT_SHOWN)
         years = [int(table.index[0][:4])] + [int(e[:4]) for e in ends.values]   # 점마다 연도 (2016~2026)
         assert len(set(years)) == len(years)
-        start, end = st.slider("기간 (시작 연도 ~ 끝 연도)", years[0], years[-1], (years[0], years[-1]))
+        start, end = st.slider("기간 (시작 연도 – 끝 연도)", years[0], years[-1], (years[0], years[-1]))
         if start >= end:
             st.warning("끝 연도를 시작 연도보다 뒤로 골라 주세요.")
         elif chosen:
@@ -231,9 +378,12 @@ def main():
             "- **이유 1, 가치함정:** 싸 보이는 종목 중 계속 싼 채로 머문 회사가 많았습니다. 종합 건설업은 40번 선별돼 "
             "평균 −11.7%였고, 한신공영은 8년 연속 선별돼 그 해들만 복리로 −58%였습니다.\n"
             "- **이유 2, 대형주 장세:** 소수 대형주가 지수를 끌어올린 해(2024·2025 기준일)에는 동일 비중으로 산 중소형 "
-            "저PBR 종목이 KOSPI보다 25~45%p 뒤졌습니다. 후보 전체를 시총가중하면 205.6%로 KOSPI와 비슷해집니다.\n"
+            "저PBR 종목이 KOSPI보다 25–45%p 뒤졌습니다. 후보 전체를 시총가중하면 205.6%로 KOSPI와 비슷해집니다.\n"
             "- **바꿔 봐도 비슷합니다:** 부채비율 200% 초과 제외 27.6%, 모멘텀 21.1%. value_mom(56.3%)은 남은 종목이 "
             "몇 개뿐인 해가 많아 운일 가능성이 큽니다.")
+
+    with tab3:
+        dm_tab()
 
     st.divider()
     st.caption("투자 권유가 아닌 학습용 프로젝트입니다. 과거 결과는 미래 수익을 보장하지 않습니다.")
