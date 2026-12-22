@@ -12,7 +12,14 @@
   4) 비용 매수·매도 각 0.3%, 0.5%, 1.0%일 때 초과수익과 본전 비용(= 비용 전 초과 / 월 평균 (매수+매도 비율))
   5) 초과수익(비용 전)이 가장 큰 3개월을 뺀 결과
 합격: 1) 비용 전 t ≥ 2, 3) 비용 후 초과 > 0
+
+  .venv/bin/python robustness_dm.py --all
+코스피+코스닥 합본 예측(replicate_dm_predictions_all.csv)에 같은 확인 1~5. 시총은 두 시장 monthly_prices*.csv,
+시총 10분위는 두 시장 합쳐 그달 다시. 참고로 상위 10%의 같은 크기 대비 초과를 산 종목의 시장별로 나눠 보여준다
+(같은 상위 10% 중 코스피 종목만 / 코스닥 종목만 동일가중, 비교 기준은 합본 같은 크기 평균, 교체율도 시장별).
 """
+import sys
+
 import pandas as pd
 
 from model_xgb import TEST_START, month_decile
@@ -20,6 +27,9 @@ from walkforward import t_value
 
 PRED_CSV = "replicate_dm_predictions.csv"
 PRICES_CSV = "monthly_prices.csv"
+ALL_PRED_CSV = "replicate_dm_predictions_all.csv"
+ALL_CLEAN_CSV = "monthly_clean_all.csv"
+PRICES_KOSDAQ_CSV = "monthly_prices_kosdaq.csv"
 COSTS = [0.003, 0.005, 0.010]
 BASE_COST = 0.003
 DROP_BEST = 3
@@ -61,16 +71,23 @@ def show(rows):
 
 
 def main():
-    p = pd.read_csv(PRED_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
+    all_mode = "--all" in sys.argv
+    pred_csv = ALL_PRED_CSV if all_mode else PRED_CSV
+    p = pd.read_csv(pred_csv, dtype={"종목코드": str}, encoding="utf-8-sig")
     dropped = int((p["월말"] >= TEST_START).sum())
     p = p[p["월말"] < TEST_START].copy()
-    caps = pd.read_csv(PRICES_CSV, dtype={"종목코드": str}, encoding="utf-8-sig", usecols=["월말", "종목코드", "시가총액"])
+    caps = pd.concat([pd.read_csv(f, dtype={"종목코드": str}, encoding="utf-8-sig", usecols=["월말", "종목코드", "시가총액"])
+                      for f in ([PRICES_CSV, PRICES_KOSDAQ_CSV] if all_mode else [PRICES_CSV])], ignore_index=True)
     p = p.merge(caps, on=["월말", "종목코드"], how="left", validate="one_to_one")
     assert p["시가총액"].notna().all()
+    if all_mode:
+        mk = pd.read_csv(ALL_CLEAN_CSV, dtype={"종목코드": str}, encoding="utf-8-sig", usecols=["월말", "종목코드", "시장"])
+        p = p.merge(mk, on=["월말", "종목코드"], how="left", validate="one_to_one")
+        assert p["시장"].notna().all()
     p["cap_dec"] = month_decile(p, "시가총액")
     p["s_dec"] = month_decile(p, "score")
     p["size_mean"] = p.groupby(["월말", "cap_dec"])["next_ret"].transform("mean")
-    print(f"{PRED_CSV}: {len(p):,}행, {p['월말'].nunique()}개월 ({p['월말'].min()} ~ {p['월말'].max()}), 2020-12 이후 버린 행 {dropped}")
+    print(f"{pred_csv}: {len(p):,}행, {p['월말'].nunique()}개월 ({p['월말'].min()} ~ {p['월말'].max()}), 2020-12 이후 버린 행 {dropped}")
     print(f"기본 비용: 매수·매도 각 {BASE_COST:.1%}")
 
     top = lambda g: g[g["s_dec"] == 10]  # noqa: E731
@@ -120,6 +137,20 @@ def main():
                      "비용 전": f"{rest['초과'].mean() * 100:+.2f} (t {t_value(rest['초과']):.2f})",
                      "비용 후": f"{n.mean() * 100:+.2f} (t {t_value(n):.2f})"})
     print(pd.DataFrame(rows).set_index("전략").to_string())
+
+    if all_mode:
+        print("\n참고) 상위 10%의 같은 크기 대비 초과수익을 산 종목의 시장별로 (합격 판정에 안 씀)")
+        print("   상위 10% 중 시장별 평균 종목 수: " + ", ".join(
+            f"{k} {v:.1f}" for k, v in p[p["s_dec"] == 10].groupby(["월말", "시장"]).size().groupby("시장").mean().items())
+            + " | 그달 전체 중 비율: " + ", ".join(
+            f"{k} {v:.1%}" for k, v in p.groupby("시장").size().div(len(p)).items()))
+        rows = [line("합본 상위 10% 전체 (= 1)", size_adj)]
+        for mkt in ("KOSPI", "KOSDAQ"):
+            sub = p[p["시장"] == mkt]   # 같은 크기 평균(size_mean)은 합본 기준 그대로
+            empty = int((sub.groupby("월말")["s_dec"].apply(lambda x: (x == 10).sum()) == 0).sum())
+            r = portfolio(sub, top, lambda g, sel: sel["size_mean"])
+            rows.append(line(f"그중 {mkt} 종목만" + (f" (빈 달 {empty})" if empty else ""), r))
+        show(rows)
 
     t1 = t_value(size_adj["초과"])
     n3 = net(ex_small, BASE_COST).mean()

@@ -15,6 +15,9 @@
   설정으로 다시 학습해 뽑는다 (예측이 저장된 것과 같은지 확인한 뒤에만 씀).
 보조: 실제 수익률을 매달 상하위 1%에서 누른(윈저라이즈) 값으로 본 10−1 차이.
 예측은 replicate_dm_predictions.csv에 저장.
+--all: 코스피+코스닥 합본(monthly_clean_all.csv, 시가총액은 두 시장 monthly_prices*.csv)으로 같은 설정 한 번.
+  표준화·그달 평균·표준편차·시총 10분위는 두 시장을 합친 그달 종목들로 계산. 비교 대상은 저장된 코스피 DM 예측.
+  예측은 replicate_dm_predictions_all.csv.
 """
 import numpy as np
 import pandas as pd
@@ -26,6 +29,8 @@ from walkforward import YEARS, decile_table, monthly_spearman, t_value, top_port
 
 PRICES_CSV = "monthly_prices.csv"
 OUT_CSV = "replicate_dm_predictions.csv"
+OUT_ALL_CSV = "replicate_dm_predictions_all.csv"
+PRICES_KOSDAQ_CSV = "monthly_prices_kosdaq.csv"
 HORIZONS = [1, 3, 6, 9, 12]
 MOM = [f"MOM{h}" for h in HORIZONS]
 DM_INPUTS = [f"z_{m}" for m in MOM] + [f"mean_{m}" for m in MOM] + [f"std_{m}" for m in MOM] + ["cap_decile"]
@@ -88,10 +93,14 @@ def report_row(p):
 
 
 def main():
-    df = pd.read_csv(CLEAN_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
+    import sys
+    all_mode = "--all" in sys.argv   # 코스피+코스닥 합본: monthly_clean_all.csv → replicate_dm_predictions_all.csv
+    clean_csv, out_csv = ("monthly_clean_all.csv", OUT_ALL_CSV) if all_mode else (CLEAN_CSV, OUT_CSV)
+    df = pd.read_csv(clean_csv, dtype={"종목코드": str}, encoding="utf-8-sig")
     n_test = int((df["월말"] >= TEST_START).sum())
     df = df[df["월말"] < TEST_START].copy()
-    caps = pd.read_csv(PRICES_CSV, dtype={"종목코드": str}, encoding="utf-8-sig", usecols=["월말", "종목코드", "시가총액"])
+    caps = pd.concat([pd.read_csv(f, dtype={"종목코드": str}, encoding="utf-8-sig", usecols=["월말", "종목코드", "시가총액"])
+                      for f in ([PRICES_CSV, PRICES_KOSDAQ_CSV] if all_mode else [PRICES_CSV])], ignore_index=True)
     df = df.merge(caps, on=["월말", "종목코드"], how="left", validate="one_to_one")
     assert df["시가총액"].notna().all()
     df = add_inputs(df)
@@ -100,32 +109,40 @@ def main():
     print(f"테스트(월말 {TEST_START[:7]} 이후) {n_test:,}행 버림. DM 설정: {DM_PARAMS}, 최대 {MAX_ROUNDS}, 조기 종료 {EARLY_STOP}")
 
     dm, dm_imp, dm_info = walk(df, DM_INPUTS, DM_PARAMS, monthly_class_mean)
-    dm.to_csv(OUT_CSV, index=False, encoding="utf-8-sig")
+    dm.to_csv(out_csv, index=False, encoding="utf-8-sig")
+    print(f"입력 {clean_csv} → 예측 {out_csv}")
     print("\n연도  학습행  조기종료행  예측행 | 경계로 뺀 행 | DM 나무 수  조기종료 logloss")
     for y, a, b, c, cuts, n, s in dm_info:
         print(f"{y}  {a:>6,}  {b:>8,}  {c:>6,} | {cuts[0]} / {cuts[1]} / {cuts[2]} | {n:>5}  {s:.4f}")
 
-    old = pd.read_csv(OLD_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
-    old = old[old["월말"] < TEST_START]
-    assert len(old) == len(dm) and (old[["월말", "종목코드"]].to_numpy() == dm[["월말", "종목코드"]].to_numpy()).all()
+    if all_mode:   # 비교: 코스피만으로 돌린 DM (저장된 예측, 다시 학습 안 함)
+        old = pd.read_csv(OUT_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
+        old = old[old["월말"] < TEST_START]
+        names, same = ("DM 코스피", "DM 합본"), None
+        print(f"\n=== 84개월 ({dm['월말'].min()} ~ {dm['월말'].max()}) DM 코스피(저장된 {OUT_CSV}) vs DM 코스피+코스닥 ===")
+    else:
+        old = pd.read_csv(OLD_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
+        old = old[old["월말"] < TEST_START]
+        assert len(old) == len(dm) and (old[["월말", "종목코드"]].to_numpy() == dm[["월말", "종목코드"]].to_numpy()).all()
+        names = ("기존", "DM")
 
-    # 기존 모델 중요도: 같은 설정으로 다시 학습해 예측이 저장된 것과 같은지 확인
-    for c, out in zip(RET_COLUMNS, INPUT_COLUMNS):
-        df[out] = month_rank(df, c)
-    pooled = lambda tr: tr.groupby("next_decile")["next_ret"].mean().reindex(range(1, 11)).to_numpy()  # noqa: E731
-    redo, old_imp, _ = walk(df, INPUT_COLUMNS, PARAMS, pooled)
-    same = np.abs(redo["score"].to_numpy() - old["score"].to_numpy()).max()
-    print(f"\n기존 모델 다시 학습: 저장된 점수와 최대 차이 {same:.2e}" + (" → 같음, 중요도 사용" if same < 1e-6 else " → 다름, 중요도 버림"))
-
-    print(f"\n=== 84개월 ({dm['월말'].min()} ~ {dm['월말'].max()}) 기존(ret_1~12 순위, 깊이 3) vs DM(입력 16개, 기본값) ===")
+        # 기존 모델 중요도: 같은 설정으로 다시 학습해 예측이 저장된 것과 같은지 확인
+        for c, out in zip(RET_COLUMNS, INPUT_COLUMNS):
+            df[out] = month_rank(df, c)
+        pooled = lambda tr: tr.groupby("next_decile")["next_ret"].mean().reindex(range(1, 11)).to_numpy()  # noqa: E731
+        redo, old_imp, _ = walk(df, INPUT_COLUMNS, PARAMS, pooled)
+        same = np.abs(redo["score"].to_numpy() - old["score"].to_numpy()).max()
+        print(f"\n기존 모델 다시 학습: 저장된 점수와 최대 차이 {same:.2e}" + (" → 같음, 중요도 사용" if same < 1e-6 else " → 다름, 중요도 버림"))
+        print(f"\n=== 84개월 ({dm['월말'].min()} ~ {dm['월말'].max()}) 기존(ret_1~12 순위, 깊이 3) vs DM(입력 16개, 기본값) ===")
+    pairs = ((names[0], old), (names[1], dm))
     rows = {}
-    for name, p in (("기존", old), ("DM", dm)):
+    for name, p in pairs:
         rows[name] = report_row(p)
     print("점수 10분위별 다음 달 평균 수익률(%, 1 = 최하위):")
     print(pd.DataFrame({k: v[0] for k, v in rows.items()}).round(2).to_string())
     summary = []
     for name, (table, spread, ic, port) in rows.items():
-        w = winsor_spread(old if name == "기존" else dm)
+        w = winsor_spread(dict(pairs)[name])
         summary.append({"모델": name, "10−1(%p)": spread.mean(), "t": t_value(spread),
                         "IC": ic.mean(), "IC t": t_value(ic), "IC 양수 달": f"{int((ic > 0).sum())}/{len(ic)}",
                         "상위10% 초과 비용 전(%p)": port["초과"].mean() * 100, "t(전)": t_value(port["초과"]),
@@ -138,7 +155,7 @@ def main():
 
     print("\n연도별:")
     yr = []
-    for name, p in (("기존", old), ("DM", dm)):
+    for name, p in pairs:
         for y, g in p.groupby("연도"):
             _, spread, ic, port = report_row(g)
             yr.append({"연도": y, "모델": name, "10−1": spread.mean(), "IC": ic.mean(),
@@ -149,7 +166,7 @@ def main():
     print("\n입력 중요도 (total gain 비율, 7개 연도 평균, %):")
     dm_i = pd.DataFrame(dm_imp).mean(axis=1).sort_values(ascending=False) * 100
     print("DM:   " + ", ".join(f"{k} {v:.1f}" for k, v in dm_i.items()))
-    if same < 1e-6:
+    if same is not None and same < 1e-6:
         old_i = pd.DataFrame(old_imp).mean(axis=1).sort_values(ascending=False) * 100
         print("기존: " + ", ".join(f"{k.replace('rank_', '')} {v:.1f}" for k, v in old_i.items()))
 

@@ -65,6 +65,29 @@ EXIT_KRX_LIQ, EXIT_ZERO = "네이버엔 없고 KRX에 정리매매 있음", "정
 EXIT_KINDS = [EXIT_NEXT, EXIT_RESUMED, EXIT_DELISTED, EXIT_VANISHED, EXIT_KRX_LIQ, EXIT_ZERO, EXIT_UNKNOWN, EXIT_LAST]
 FEATURES_CSV = "monthly_features.csv"
 CLEAN_CSV = "monthly_clean.csv"
+ALL = False                     # --all: 코스피 + 코스닥 합본 (파일 이름에 _all)
+KOSDAQ_FILES = {"monthly_prices.csv": "monthly_prices_kosdaq.csv", "monthly_features.csv": "monthly_features_kosdaq.csv",
+                "monthly_extremes.csv": "monthly_extremes_kosdaq.csv"}
+
+
+def configure_all():
+    """합본 모드: 입력은 코스피·코스닥 CSV를 합쳐 읽고, 결과 파일 이름에 _all을 붙인다 (코스피 결과는 그대로)."""
+    global ALL, OUT_UNNAMED, CLEAN_CSV, OUT_TYPES, OUT_EXTREMES, OUT_MISMATCH, OUT_KRX_NAVER, OUT_BLANKS, OUT_VANISHED, OUT_VANISHED_TODO
+    ALL = True
+    CLEAN_CSV = "monthly_clean_all.csv"
+    OUT_TYPES, OUT_EXTREMES = "clean_share_types_all.csv", "clean_extremes_all.csv"
+    OUT_MISMATCH, OUT_KRX_NAVER = "clean_cap_mismatch_all.csv", "clean_krx_vs_naver_all.csv"
+    OUT_BLANKS, OUT_VANISHED, OUT_VANISHED_TODO = "clean_blank_months_all.csv", "clean_vanished_all.csv", "clean_vanished_todo_all.csv"
+    OUT_UNNAMED = "clean_unnamed_all.csv"
+
+
+def read_market_csv(name):
+    """코스피 CSV (합본 모드면 코스닥 CSV를 아래에 붙이고 '시장' 열을 단다)."""
+    kospi = pd.read_csv(name, dtype={"종목코드": str}, encoding="utf-8-sig")
+    if not ALL:
+        return kospi
+    kosdaq = pd.read_csv(KOSDAQ_FILES[name], dtype={"종목코드": str}, encoding="utf-8-sig")
+    return pd.concat([kospi.assign(시장="KOSPI"), kosdaq.assign(시장="KOSDAQ")], ignore_index=True)
 LOOKBACK = 12
 FEATURE_COLUMNS = [f"ret_{k}" for k in range(1, LOOKBACK + 1)] + ["mom_12_1"]
 LABEL_COLUMNS = ["next_ret", "next_decile", "next_delisted", "exit_date"]  # 정답 (모델 입력 금지)
@@ -82,7 +105,7 @@ def load_names():
     cc = pd.read_csv("corp_codes.csv", dtype=str)
     names.update(dict(zip(cc["stock_code"], cc["corp_name"])))
     for n in sorted(os.listdir(KRX_CACHE)):  # 날짜순: 나중 이름이 앞 이름을 덮는다
-        if n.startswith("tickers_KOSPI_"):
+        if n.startswith("tickers_KOSPI_") or (ALL and n.startswith(("tickers_KOSDAQ_", "tickers_KONEX_"))):
             with gzip.open(os.path.join(KRX_CACHE, n), "rt", encoding="utf-8") as f:
                 names.update(json.load(f))
     return names
@@ -124,9 +147,13 @@ def cap_tables(month_ends):
     """월말(YYYY-MM-DD) → {코드: [KRX 원래 종가, 시가총액, 상장주식수]}."""
     out = {}
     for m in month_ends:
-        path = os.path.join(KRX_CACHE, f"marketcap_KOSPI_{m.replace('-', '')}.json.gz")
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            out[m] = json.load(f)
+        out[m] = {}
+        for market in (("KOSPI", "KOSDAQ") if ALL else ("KOSPI",)):
+            path = os.path.join(KRX_CACHE, f"marketcap_{market}_{m.replace('-', '')}.json.gz")
+            with gzip.open(path, "rt", encoding="utf-8") as f:
+                part = json.load(f)
+            assert not set(part) & set(out[m]), f"{m}: 두 시장에 같은 종목"
+            out[m].update(part)
     return out
 
 
@@ -175,8 +202,9 @@ def judge(r):
 
 
 def main():
-    prices = pd.read_csv(PRICES_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
-    extremes = pd.read_csv(EXTREMES_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
+    prices = read_market_csv(PRICES_CSV)
+    extremes = read_market_csv(EXTREMES_CSV)
+    assert not prices.duplicated(["월말", "종목코드"]).any(), "같은 월말·종목이 두 번 (두 시장에 동시 상장?)"
     months = sorted(prices["월말"].unique())
     caps = cap_tables(months)
     names = load_names()
@@ -201,6 +229,19 @@ def main():
     print("이름 없음 외의 이유로 애매한 종목:")
     print(amb[~only_no_name].to_string(index=False))
     print("이름 없는 종목 종류:", types[types["이름"] == ""].groupby("종류").size().to_dict())
+    if ALL:   # 이름 없는 종목 목록: 시장·기간과 '스팩 같은 가격 모양'(참고, 제외 기준 아님)
+        un = types[types["이름"] == ""][["종목코드", "종류", "행 수"]].copy()
+        g = prices.sort_values("월말").groupby("종목코드")
+        info = pd.DataFrame({"시장": g["시장"].agg(lambda x: "/".join(dict.fromkeys(x))), "첫 달": g["월말"].min(),
+                             "마지막 달": g["월말"].max(), "중앙 종가": g["수정종가"].median(),
+                             "월 변동 중앙(%)": g["수정종가"].apply(lambda x: (x.pct_change().abs().median() or 0) * 100)})
+        un = un.join(info, on="종목코드")
+        un["스팩 같은 가격"] = un["중앙 종가"].between(1900, 2600) & (un["월 변동 중앙(%)"] < 1.5)
+        un.to_csv(OUT_UNNAMED, index=False, encoding="utf-8-sig")
+        print(f"이름을 못 찾은 종목 {len(un)}개 (corp_codes.csv·KRX 종목 목록 캐시에 없음) → {OUT_UNNAMED}")
+        print(f"  시장별 {un['시장'].value_counts().to_dict()}, 종류(코드 기준) {un['종류'].value_counts().to_dict()}, "
+              f"스팩 같은 가격(중앙 종가 1,900~2,600원, 월 변동 중앙 1.5% 미만) {int(un['스팩 같은 가격'].sum())}개")
+        print(un.round(1).to_string(index=False))
     for k in ("리츠", "펀드", "스팩"):
         sub = types[types["종류"] == k]
         print(f"  {k}: " + ", ".join(f"{a} {b}" for a, b in zip(sub["종목코드"], sub["이름"])))
@@ -215,7 +256,7 @@ def main():
     judged = ext.apply(judge, axis=1, result_type="expand")
     ext["판정"], ext["근거"] = judged[0], judged[1]
     r = ext["이번 달 네이버"] / ext["전월 네이버"]
-    whole = lambda x: abs(x - round(x)) < 2e-3 * x and round(x) >= 3  # noqa: E731
+    whole = lambda x: bool(x == x and x > 0) and abs(x - round(x)) < 2e-3 * x and round(x) >= 3  # noqa: E731  (NaN이면 아님)
     ext["정수배"] = [whole(x) or whole(1 / x) for x in r]
     ext["꼭 볼 종목"] = ext["종목코드"].isin(MUST_CHECK)
     cols = ["월말", "종목코드", "이름", "종류", "수익률(%)", "판정", "근거", "정수배", "꼭 볼 종목",
@@ -260,9 +301,7 @@ def main():
                 continue
             row = {"월말": m, "종목코드": t, "이름": names.get(t, ""), "KRX 종가": k[0], "네이버": p, "비율": p / k[0]}
             if abs(p - k[0]) > 0.5:  # 다른 날짜 네이버 종가와 같은지 (날짜 어긋남 점검)
-                path = os.path.join(KRX_CACHE, f"naver_{t}_{HISTORY_START}_{END_DAY}.json.gz")
-                with gzip.open(path, "rt", encoding="utf-8") as f:
-                    series = json.load(f)
+                series = [[d, c] for d, c, _ in load_daily(t)]
                 days = [d for d, _ in series]
                 i = days.index(day) if day in days else None
                 near = [(d, c) for d, c in series[max(0, (i or 0) - 5):(i or 0) + 6]] if i is not None else []
@@ -291,6 +330,8 @@ def main():
 def load_daily(code):
     """네이버 일별 [[날짜, 수정종가, 거래량], ...] (monthly_data.py --volumes가 받은 캐시)."""
     path = os.path.join(KRX_CACHE, f"naverv_{code}_{HISTORY_START}_{END_DAY}.json.gz")
+    if ALL and not os.path.exists(path):   # 코스닥 종목 (코스피로 옮긴 종목은 코스피 캐시와 종가가 같음을 확인함)
+        path = os.path.join(KRX_CACHE, f"naverv_kosdaq_{code}_{HISTORY_START}_{END_DAY}.json.gz")
     with gzip.open(path, "rt", encoding="utf-8") as f:
         return json.load(f)
 
@@ -299,6 +340,8 @@ def check_volume_cache(codes):
     """5) 거래량 캐시(naverv_)의 날짜·종가가 처음 받은 종가 캐시(naver_)와 같은지."""
     bad = []
     for c in codes:
+        if not os.path.exists(os.path.join(KRX_CACHE, f"naver_{c}_{HISTORY_START}_{END_DAY}.json.gz")):
+            continue   # 코스닥은 처음부터 거래량까지 한 번에 받아서 옛 종가 캐시가 없다
         with gzip.open(os.path.join(KRX_CACHE, f"naver_{c}_{HISTORY_START}_{END_DAY}.json.gz"), "rt", encoding="utf-8") as f:
             old = json.load(f)
         new = load_daily(c)
@@ -316,15 +359,25 @@ def suspended_at(daily, days):  # noqa: D401
 def build(months, types, ext, mis):
     """monthly_clean.csv 만들기 (원본 CSV는 읽기만)."""
     print("=" * 70, "\nmonthly_clean.csv 만들기")
-    feats = pd.read_csv(FEATURES_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
-    prices = pd.read_csv(PRICES_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
+    feats = read_market_csv(FEATURES_CSV)
+    prices = read_market_csv(PRICES_CSV)
+    if ALL:   # 다음 월말에 두 시장 어느 목록에도 없을 때만 상장폐지 (코스닥 → 코스피 이전은 계속 거래)
+        listed = {m: set(g) for m, g in prices.groupby("월말")["종목코드"]}
+        mi = {m: i for i, m in enumerate(months)}
+        new = [(float("nan") if mi[m] + 1 >= len(months) else float(t not in listed[months[mi[m] + 1]]))
+               for t, m in zip(feats["종목코드"], feats["월말"])]
+        moved = int(((feats["next_delisted"] == 1) & (pd.Series(new) == 0)).sum())
+        other = int(((feats["next_delisted"] == 0) & (pd.Series(new) == 1)).sum())
+        print(f"next_delisted 두 시장 합쳐 다시: 1 → 0 (다른 시장으로 이전) {moved}행, 0 → 1 {other}행")
+        assert other == 0
+        feats["next_delisted"] = new
     caps = cap_tables(months)
     idx = {m: i for i, m in enumerate(months)}
     codes = sorted(feats["종목코드"].unique())
 
     # 5) 거래량 캐시 확인
     differ = check_volume_cache(codes)
-    print(f"5) 거래량 캐시 {len(codes)}종목: 처음 받은 종가와 날짜·종가가 다른 종목 {len(differ)}개 {differ[:10]}")
+    print(f"5) 거래량 캐시 (옛 종가 캐시 있는 종목만 비교) {len(codes)}종목: 처음 받은 종가와 날짜·종가가 다른 종목 {len(differ)}개 {differ[:10]}")
     assert not differ, "거래량 캐시의 종가가 처음 받은 종가와 다름"
     daily_by_code = {c: load_daily(c) for c in codes}
 
@@ -461,7 +514,7 @@ def build(months, types, ext, mis):
     sizes = df.groupby("월말")["next_ret"].transform("size")
     df["next_decile"] = ((ranks - 1) * 10 // sizes + 1).astype(int)
     checked = df.copy()
-    df = df[["월말", "종목코드"] + FEATURE_COLUMNS + LABEL_COLUMNS + MARK_COLUMNS]
+    df = df[["월말", "종목코드"] + (["시장"] if ALL else []) + FEATURE_COLUMNS + LABEL_COLUMNS + MARK_COLUMNS]
     df.to_csv(CLEAN_CSV, index=False, encoding="utf-8-sig")
 
     print("\n단계별 행 수:")
@@ -596,6 +649,8 @@ def verify(df, feats, prices, blank, susp, months, idx, common):
 
 if __name__ == "__main__":
     import sys
+    if "--all" in sys.argv:
+        configure_all()
     if "--fetch-vanished" in sys.argv:
         fetch_vanished()
     else:
