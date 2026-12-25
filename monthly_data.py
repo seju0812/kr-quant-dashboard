@@ -45,6 +45,8 @@ monthly_features.csv : 종목·월말마다
     (날짜·수정종가·거래량), 하나라도 다르면(분할·병합 등으로 수정주가가 바뀜) 그 종목은 처음부터 다시 받는다.
     겹치는 기간에 행이 없고(거래 끝남) 이번 달 목록에도 없는 종목은 받지 않고 그대로 쓴다. 결과는 naver_update.csv.
   - --offline: 받지 않고 캐시만 쓴다 (캐시에 없으면 오류). 리허설용.
+  - 새로 받은 캐시 파일(받은 원본)마다 받은 시각을 live_data/YYYY-MM/cache/received.csv에 한 줄씩 남긴다
+    (LIVE_PLAN.md 8절). 채점(live_score.py)은 이 캐시만 읽고 다시 받지 않는다. live_data/는 git에 올리지 않는다.
 """
 import argparse
 import calendar
@@ -140,6 +142,28 @@ def configure_live(end_month, out, offline):
     others = sorted(d for d in glob.glob(os.path.join(LIVE_ROOT, "*", "cache")) if os.path.normpath(d) != os.path.normpath(bt.KRX_CACHE))
     bt.CACHE_READ_DIRS = [RESEARCH_CACHE] + others[::-1]
     bt.OFFLINE = offline
+    bt.cached = received_logger(bt.cached, bt.KRX_CACHE)
+
+
+RECEIVED_CSV = "received.csv"
+
+
+def received_logger(cached, cache_dir):
+    """bt.cached를 감싸서, 새로 받아 cache_dir에 저장한 파일의 이름과 받은 시각(KST)을 received.csv에 추가한다."""
+    def wrapped(name, fetch):
+        path = os.path.join(cache_dir, name + ".json.gz")
+        existed = os.path.exists(path)
+        data = cached(name, fetch)
+        if not existed and os.path.exists(path):
+            log = os.path.join(cache_dir, RECEIVED_CSV)
+            new = not os.path.exists(log)
+            with open(log, "a", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["파일", "받은 시각(KST)"])
+                w.writerow([name + ".json.gz", datetime.datetime.now(KST).isoformat(timespec="seconds")])
+        return data
+    return wrapped
 
 
 _INDEX = None

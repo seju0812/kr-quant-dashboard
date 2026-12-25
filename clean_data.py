@@ -614,6 +614,19 @@ def load_krx_raw(code, month_end):
         return json.load(f)["rows"]
 
 
+def log_received(path):
+    """새로 받은 캐시 파일 이름과 받은 시각(KST)을 같은 폴더의 received.csv에 추가 (monthly_data.py와 같은 형식)."""
+    import csv
+    import datetime as _dt
+    log = os.path.join(os.path.dirname(path), "received.csv")
+    new = not os.path.exists(log)
+    with open(log, "a", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["파일", "받은 시각(KST)"])
+        w.writerow([os.path.basename(path), _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=9))).isoformat(timespec="seconds")])
+
+
 def fetch_vanished():
     """OUT_VANISHED_TODO의 행마다 KRX 개별종목 시세(원래 종가)를 딱 1번 조회해 캐시 (빈 결과도 저장 → 다시 조회 안 함)."""
     todo = pd.read_csv(out(OUT_VANISHED_TODO), dtype={"종목코드": str}, encoding="utf-8-sig")
@@ -640,6 +653,7 @@ def fetch_vanished():
         os.makedirs(os.path.dirname(path), exist_ok=True)   # 없던 캐시는 쓰기 폴더(실시간: live_data/YYYY-MM/cache)에
         with gzip.open(path, "wt", encoding="utf-8") as f:
             json.dump({"rows": sorted(rows), "note": note}, f, ensure_ascii=False)
+        log_received(path)   # 받은 시각 (LIVE_PLAN.md 8절)
         traded = [r for r in rows if r[0] > start and r[2] > 0]
         print(f"  {code} {m}: {note}, {len(rows)}행, 월말 뒤 거래 {len(traded)}일"
               + (f" ({traded[0][0]}~{traded[-1][0]}, 마지막 종가 {traded[-1][1]:,.0f})" if traded else ""))

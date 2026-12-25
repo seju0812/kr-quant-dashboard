@@ -25,9 +25,18 @@
     종가에 팔거나, 그 전에 상장폐지되면 마지막 거래일 종가 등, clean_data.py 규칙 그대로) 해결로 본다. 보유 기간에 못 믿는 달이
     끼는 등 clean_data.py 규칙상 정답을 만들 수 없는 종목은 계속 대기로 남는다.
   - 회전: 전달 예측 파일의 보유와 비교한 (매수 비율 + 매도 비율). 첫 달은 전부 매수.
+
+참고: KRX 종가 기준 (LIVE_PLAN.md 8절, 2026-12-26 첫 예측 전에 추가. 판정에는 쓰지 않음):
+  - 주 채점은 위 그대로 네이버 가격(next_ret). 같은 줄에 '참고(KRX 종가)' 열을 항상 같이 적는다.
+  - 산 종목·비교 종목 모두 다음 달 수익률을 KRX 월말 종가(그날 전종목 시가총액 캐시의 종가)로 바꿔 같은 계산을 한다.
+  - 네이버 값을 그대로 쓰는 경우: 두 월말 사이 상장주식수가 바뀐 종목(분할·병합·증자 등, 개수 기록),
+    그 밖에 KRX 값이 없거나 0인 종목·다음 월말에 팔지 않은 종목(exit_date가 다음 월말이 아님: 정지·상장폐지 등, 개수 기록).
+  - KRX 자료는 받아 둔 캐시(live_data/*/cache, krx_cache)만 읽고 다시 받지 않는다. 없으면 '자료 없음'으로 적고 주 채점은 그대로.
 """
 import argparse
 import datetime as dt
+import glob
+import gzip
 import json
 import os
 import subprocess
@@ -47,6 +56,7 @@ PENDING_CSV = os.path.join(LIVE_DIR, "pending.csv")
 RESOLVED_CSV = os.path.join(LIVE_DIR, "pending_resolved.csv")
 CORRECTIONS_CSV = os.path.join(LIVE_DIR, "results_corrections.csv")
 ZERO = "0" * 40
+REF = "참고(KRX 종가) "
 
 
 def append(path, rows):
@@ -148,6 +158,55 @@ def metrics(both, end):
     return row
 
 
+def krx_closes(day, data):
+    """그날 KOSPI+KOSDAQ {종목코드: [종가, 시가총액, 상장주식수]} (받아 둔 캐시만). 한 시장이라도 없으면 None."""
+    dirs = [os.path.join(data, "cache")] + sorted(glob.glob(os.path.join("live_data", "*", "cache")), reverse=True) + ["krx_cache"]
+    out = {}
+    for mkt in ("KOSPI", "KOSDAQ"):
+        path = next((p for p in (os.path.join(d, f"marketcap_{mkt}_{day}.json.gz") for d in dirs) if os.path.exists(p)), None)
+        if path is None:
+            return None
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            for code, v in json.load(f).items():
+                out.setdefault(code, v)
+    return out
+
+
+def krx_reference(p, now, nxt, next_end):
+    """p(그달 행: 종목코드, next_ret, exit_date, cap_dec)의 next_ret을 KRX 월말 종가 수익률로 바꾼 복사본과 개수.
+    상장주식수가 바뀐 종목, KRX 값이 없거나 다음 월말에 팔지 않은 종목은 네이버 값 그대로."""
+    q = p.copy()
+    n = {"KRX 종가 사용": 0, "주식수 바뀌어 네이버 사용": 0, "그 밖에 네이버 사용": 0}
+    for ix, code, ret, exit_date in zip(q.index, q["종목코드"], q["next_ret"], q["exit_date"]):
+        if pd.isna(ret):
+            continue   # 정답 없음은 그대로 (pending)
+        a, b = now.get(code), nxt.get(code)
+        if exit_date != next_end or not a or not b or not a[0] or not b[0]:
+            n["그 밖에 네이버 사용"] += 1
+        elif a[2] != b[2]:
+            n["주식수 바뀌어 네이버 사용"] += 1
+        else:
+            q.at[ix, "next_ret"] = b[0] / a[0] - 1
+            n["KRX 종가 사용"] += 1
+    q["size_mean"] = q.groupby("cap_dec")["next_ret"].transform("mean")
+    return q, n
+
+
+def reference_metrics(p, both, end, data):
+    """참고: KRX 종가 기준 같은 계산 (판정에 쓰지 않음). 다음 월말은 --data 폴더 info.json의 마지막 거래일."""
+    info_path = os.path.join(data, "info.json")
+    nxt_day = json.load(open(info_path, encoding="utf-8")).get("last_trading_day") if os.path.exists(info_path) else None
+    now = krx_closes(end.replace("-", ""), data)
+    nxt = krx_closes(nxt_day, data) if nxt_day else None
+    if now is None or nxt is None:
+        return {REF + "상태": "자료 없음 (받아 둔 KRX 캐시 없음, 다시 받지 않음)"}
+    q, n = krx_reference(p, now, nxt, f"{nxt_day[:4]}-{nxt_day[4:6]}-{nxt_day[6:]}")
+    both_q = pd.concat([both[both["월말"] != end], q], ignore_index=True)
+    row = {REF + "상태": "계산함", **{REF + k: v for k, v in n.items()}}
+    row.update({REF + k: v for k, v in metrics(both_q, end).items() if "정답 없음" not in k and "종목 수" not in k})
+    return row
+
+
 def score(month, data):
     if not os.path.exists(pred_path(month)):
         raise SystemExit(f"{pred_path(month)}가 없습니다.")
@@ -164,6 +223,7 @@ def score(month, data):
            "push 시각(KST)": pub["push 시각(KST)"].iloc[0], "늦음": pub["늦음"].fillna("").iloc[0],
            "종목 수": len(p), "정답 없음": int(p["next_ret"].isna().sum())}
     row.update(metrics(both, end))
+    row.update(reference_metrics(p, both, end, data))   # 참고만, 판정에 쓰지 않음
     append(RESULTS_CSV, [row])
     miss = p[p["next_ret"].isna()]
     if len(miss):
@@ -197,6 +257,7 @@ def resolve(data):
                "원래 정답 없음": int((pend["예측 달"] == month).sum()), "이번에 풀림": len(hit),
                "남은 대기": int(p["next_ret"].isna().sum())}
         row.update(metrics(both, end))
+        row.update(reference_metrics(p, both, end, data))   # 참고만
         append(CORRECTIONS_CSV, [row])
         print(f"{month}: {len(hit)}종목 풀림 → {RESOLVED_CSV}, 보정 결과 → {CORRECTIONS_CSV} (results.csv는 그대로)")
 
