@@ -122,6 +122,40 @@ def test_clean_data_log_received():
         assert rows[0] == ["파일", "받은 시각(KST)"] and [r[0] for r in rows[1:]] == ["krxraw_A.json.gz", "krxraw_B.json.gz"]
         assert all(r[1].endswith("+09:00") for r in rows[1:])
 
+
+def test_split_5_to_1_same_basis():
+    """채점 기간 중 5대 1 분할 (만든 예시): 산 가격과 판 가격이 같은 기준(다음 달 말에 새로 받은 수정주가)이어야 한다.
+    12월 말 10,000원 → 1월 중순 5대 1 분할 → 1월 말 2,100원. 같은 기준이면 +5%, 섞이면 −79%."""
+    import importlib
+    import clean_data as cd
+    sys.argv = ["monthly_data.py"]
+    md = importlib.import_module("monthly_data")
+    old = [["20261127", 9800.0, 10], ["20261201", 9900.0, 10], ["20261230", 10000.0, 10]]   # 12월에 저장한 원본 (분할 전)
+    naver_now = [["20261127", 1960.0, 50], ["20261201", 1980.0, 50], ["20261230", 2000.0, 50],   # 1월 말 네이버: 과거도 1/5로 수정
+                 ["20270115", 2050.0, 50], ["20270129", 2100.0, 50]]
+    calls = []
+
+    def fetch(start, end):
+        calls.append((start, end))
+        return [r for r in naver_now if start <= r[0] <= end]
+    old_copy = [list(r) for r in old]
+    rows, how, memo = md.extend_rows(old, "20261230", "20270129", fetch, active=True)
+    assert how.startswith("전체 다시") and calls[-1] == (md.HISTORY_START, "20270129"), how   # 겹치는 날 값이 달라서 처음부터 다시
+    assert old == old_copy                                                                      # 12월 원본은 바뀌지 않음
+    months = ["2026-12-30", "2027-01-29"]
+    info = ({d: (c, v) for d, c, v in rows}, rows[-1][0], [(d, c) for d, c, v in rows if v > 0])
+    entry = info[0]["20261230"][0]
+    kind, exit_date, exit_price, _ = cd.exit_for(info, 0, months, {"2026-12": 0, "2027-01": 1})
+    ret = exit_price / entry - 1
+    assert (entry, exit_price, exit_date) == (2000.0, 2100.0, "2027-01-29")
+    assert abs(ret - 0.05) < 1e-12                     # +5%
+    mixed = exit_price / old[-1][1] - 1                # 12월 원본 시작가 + 새 끝가로 섞으면 −79%
+    assert abs(mixed - (-0.79)) < 1e-12 and abs(ret - mixed) > 0.5
+    # 참고(KRX 종가): KRX 원래 종가 10,000 → 2,100, 상장주식수 100 → 500 → 네이버 값(+5%) 그대로
+    p = pd.DataFrame({"종목코드": ["S"], "next_ret": [ret], "exit_date": ["2027-01-29"], "cap_dec": [1]})
+    q, n = ls.krx_reference(p, {"S": [10000, 0, 100]}, {"S": [2100, 0, 500]}, "2027-01-29")
+    assert abs(q["next_ret"].iloc[0] - 0.05) < 1e-12 and n["주식수 바뀌어 네이버 사용"] == 1
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
