@@ -9,6 +9,7 @@
             단계별 개수와 방법 설명만 보여준다
   백테스트: backtest_yearly*.csv (연도별 요약)
   딥 모멘텀: public_data/dm_*.csv (make_public_data.py가 robustness_dm.py 함수로 만든 월별·등급별 요약, 종목별 값 없음)
+  싼 주식, 진짜일까 함정일까: quality_check.csv (로컬, 회사별 표) 또는 public_data/check_summary.csv (공개판, 개수만)
 """
 import glob
 import math
@@ -18,6 +19,8 @@ import re
 import altair as alt
 import pandas as pd
 import streamlit as st
+
+import check_view as cv
 
 
 FUNDAMENTALS_CSV = "fundamentals.csv"
@@ -383,6 +386,106 @@ def dm_tab():
     st.markdown("**한계**" + DM_LIMITS)
 
 
+# ---------- 싼 주식, 진짜일까 함정일까 (CHECK_PLAN.md, quality_check.py 결과만 읽음) ----------
+
+CHECK_CSV = "quality_check.csv"
+CHECK_SUMMARY_CSV = os.path.join("public_data", "check_summary.csv")
+VIEW_COLORS = {"원래 판정": "#1f77b4", "사후 점검 후": "#e8590c"}   # 밝은·어두운 화면 모두 대비 3.5 이상
+CHECK_EXPLAIN = """
+세 가지 모두 DART에 공시된 재무제표로 계산했습니다. 기준은 결과를 보기 전에 `CHECK_PLAN.md`에 적어 두었고, 결과를 본 뒤에 바꾸지 않았습니다.
+
+- **현금 — 번 돈이 실제로 통장에 들어오나?** 장부상 이익은 났는데 현금이 안 들어오면(물건을 외상으로만 팔았거나, 재고가 쌓이는 경우) 이익이 부풀려졌을 수 있습니다.
+  최근 4분기 **영업으로 들어온 현금이 순이익의 절반도 안 되면** 빨간불입니다. 순이익이 적자면 비교하지 않습니다(비교 불가).
+- **최근 이익 — 요즘 장사가 갑자기 나빠졌나?** 주가가 싸 보이는 것은 과거 이익 기준이라, 최근 이익이 꺾였으면 "싼 게 아니라 나빠지는 중"일 수 있습니다.
+  2026년 3분기(7~9월) **영업이익이 1년 전 같은 분기보다 30% 이상 줄었거나 적자로 돌아서면** 빨간불입니다. 1년 전이 적자였으면 비교하지 않습니다(비교 불가).
+- **빚 — 1년 안에 갚을 빚을 가진 현금으로 갚을 수 있나?** 곧 갚아야 할 빌린 돈이 현금보다 많으면 돈을 새로 빌리거나 자산을 팔아야 할 수 있습니다.
+  2026-09-30 기준 **1년 안에 갚을 차입금·사채가 현금과 단기금융상품을 합친 것보다 많으면** 빨간불입니다.
+- 자료가 없으면 추측하지 않고 **확인 못 함**으로 둡니다.
+"""
+CHECK_LIMITS = """
+- **빨간불이 없다고 안전하거나 주가가 오른다는 뜻이 아닙니다.** 세 가지만 본 것이고, 다른 위험(소송, 업황, 지배구조 등)은 보지 않았습니다.
+- **이 검사로 수익이 나는지는 확인하지 않았습니다.** 수익률을 계산하지 않았고, 빨간불이 있는 회사와 없는 회사의 이후 주가를 비교하지 않았습니다.
+- **계정 이름이 달라 빠진 값이 있을 수 있습니다.** 정해 둔 계정 코드·이름으로만 찾았습니다. 그래서 차입금이 다른 이름의 줄에 들어 있으면 빠지고(사후 점검에서 2곳 발견), 단기금융상품이 다른 줄에 들어 있으면 현금이 적게 잡힙니다. 빚 빨간불 중에는 현금을 덜 잡아서 생긴 것이 있을 수 있습니다.
+- 빨간불은 함정으로 확정된 것이 아니라 "공시를 더 확인해 보라"는 표시입니다.
+- **투자 추천이 아닙니다.**
+"""
+
+
+def check_bar(data, title):
+    """구분(가로)별 원래 판정·사후 점검 후 막대 (글자는 테마 색, 막대 색은 두 화면 모두 대비 3.5 이상)."""
+    order = list(dict.fromkeys(data["항목"]))
+    color = alt.Color("기준:N", scale=alt.Scale(domain=list(VIEW_COLORS), range=list(VIEW_COLORS.values())),
+                      legend=alt.Legend(orient="top", title=None))
+    return alt.Chart(data, title=title).mark_bar().encode(
+        x=alt.X("항목:N", sort=order, title=None, axis=alt.Axis(labelAngle=0, labelLimit=200, labelOverlap=False)),
+        xOffset=alt.XOffset("기준:N", sort=list(VIEW_COLORS)), y=alt.Y("회사 수:Q", title="회사 수"),
+        color=color, tooltip=["항목", "기준", "회사 수"]).properties(height=320)
+
+
+def check_tab():
+    local = os.path.exists(CHECK_CSV)
+    if local:
+        q = pd.read_csv(CHECK_CSV, dtype={"종목코드": str}, encoding="utf-8-sig")
+        s = cv.summary(q)
+    elif os.path.exists(CHECK_SUMMARY_CSV):
+        s = pd.read_csv(CHECK_SUMMARY_CSV, encoding="utf-8-sig")
+    else:
+        st.info(f"검사 결과 파일이 없습니다 (`{CHECK_CSV}` 또는 `{CHECK_SUMMARY_CSV}`). README의 `quality_check.py` 실행 방법을 보세요.")
+        return
+    n = cv.count(s, "전체", "검사한 회사")
+    zero = cv.count(s, "빨간불 개수", cv.BUCKETS[0])
+    zero_unk = cv.count(s, "빨간불 개수", cv.BUCKETS[1])
+    two = cv.count(s, "빨간불 개수", "2개") + cv.count(s, "빨간불 개수", "3개")
+    two_post = cv.count(s, "빨간불 개수", "2개", "사후 점검 후") + cv.count(s, "빨간불 개수", "3개", "사후 점검 후")
+
+    # 1. 한 줄 결론과 숫자 카드 (원래 판정)
+    st.subheader(f"싸게 골라진 {n}개 중 세 검사를 모두 통과한 회사는 {zero}개뿐이고, {two}개는 빨간불이 2개 이상입니다")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("검사한 회사", f"{n}개", help="저PBR·고ROE 선별(스크리닝 탭 기본값) 결과 회사 전부")
+    c2.metric("빨간불 0개 (세 검사 모두 통과)", f"{zero}개",
+              help=f"빨간불은 없지만 판정 못 한 검사(비교 불가·확인 못 함)가 있는 {zero_unk}개는 따로 셉니다.")
+    c3.metric("빨간불 2개 이상", f"{two}개", help=f"사후 점검 후에는 {two_post}개")
+    st.caption(f"숫자는 미리 정한 기준 그대로의 **원래 판정**입니다. 결과를 본 뒤 DART 원문과 대조한 **사후 점검 후**에는 "
+               f"빨간불 2개 이상이 {two_post}개입니다. 빨간불 0개인데 판정 못 한 검사가 있는 회사 {zero_unk}개는 0개에 넣지 않았습니다.")
+
+    # 2. 막대그래프 2개
+    long = s.melt(id_vars=["구분", "항목"], value_vars=cv.VIEWS, var_name="기준", value_name="회사 수")
+    b1 = long[(long["구분"] == "빨간불 개수") & long["항목"].isin(cv.BUCKETS)].copy()
+    b1["항목"] = b1["항목"].replace({cv.BUCKETS[0]: "0개·모두 통과", cv.BUCKETS[1]: "0개·판정 못 함"})   # 축 글자가 겹치지 않게 짧게
+    b2 = long[long["구분"].str.startswith("검사: ") & (long["항목"] == "빨간불")].copy()
+    b2["항목"] = b2["구분"].str.replace("검사: ", "", regex=False)
+    g1, g2 = st.columns(2)
+    g1.altair_chart(check_bar(b1, "빨간불 개수별 회사 수"), width="stretch")
+    g2.altair_chart(check_bar(b2, "검사별 빨간불이 켜진 회사 수"), width="stretch")
+    st.caption("왼쪽: '0개·모두 통과'는 세 검사를 모두 통과한 회사, '0개·판정 못 함'은 빨간불은 없지만 비교 불가·확인 못 함인 검사가 있어 "
+               "따로 센 회사입니다. 오른쪽: 한 회사에 빨간불이 여러 개면 검사마다 한 번씩 셉니다.")
+    with st.expander("그래프 숫자 표로 보기 (판정 못 한 검사 포함)"):
+        st.dataframe(s[["구분", "항목"] + cv.VIEWS], hide_index=True, width="stretch")
+
+    # 3. 회사별 표 (로컬에만)
+    st.subheader("회사별 결과")
+    if local:
+        t = cv.company_table(q)
+        picked = st.multiselect("빨간불 개수로 골라 보기 (원래 판정 기준)", [0, 1, 2, 3], default=[0, 1, 2, 3])
+        shown = t[t["빨간불 개수"].isin(picked)]
+        st.caption(f"{len(shown)}개 / {len(t)}개. 검사 3개와 빨간불 개수는 **원래 판정 그대로**이고, 결과를 본 뒤 바뀐 내용은 "
+                   "**사후 점검** 칸에만 적었습니다.")
+        st.dataframe(shown, hide_index=True, width="stretch",
+                     column_config={"사후 점검": st.column_config.TextColumn(width="large"),
+                                    "판정 못 한 검사": st.column_config.NumberColumn(help="비교 불가·확인 못 함인 검사 수")})
+    else:
+        st.info("회사별 표는 공개판에 넣지 않았습니다 (회사 이름 대부분이 아직 공개되지 않음). 로컬에서 `quality_check.py`를 실행해 "
+                f"`{CHECK_CSV}`가 있으면 보입니다.")
+
+    # 4. 기준 설명, 5. 한계와 기준일
+    st.subheader("세 가지 기준")
+    st.markdown(CHECK_EXPLAIN)
+    st.markdown("**한계**" + CHECK_LIMITS)
+    d = s.iloc[0]
+    st.caption(f"자료 기준일: 재무 {d['재무 기준']}, 검사 실행 {d['검사 실행']}, 사후 점검 {d['사후 점검']}, "
+               f"대상 선별 {d['대상 선별']}. 읽은 파일: `{CHECK_CSV if local else CHECK_SUMMARY_CSV}`")
+
+
 def screening_full():
     df, day, counts = screening_universe()
     st.caption(f"데이터 기준일: PBR {day} (`{latest_kospi_csv()}`), 재무는 `{FUNDAMENTALS_CSV}` (DART TTM)")
@@ -427,7 +530,7 @@ def main():
     st.set_page_config(page_title="한국 주식 퀀트 대시보드", layout="wide")
     st.title("한국 주식 퀀트 대시보드")
     st.caption("가치 스크리닝, 10년 백테스트, 딥 모멘텀 논문 재현")
-    tab1, tab2, tab3 = st.tabs(["스크리닝", "백테스트", "딥 모멘텀"])
+    tab1, tab2, tab3, tab4 = st.tabs(["스크리닝", "백테스트", "딥 모멘텀", "싼 주식, 진짜일까 함정일까"])
 
     with tab1:
         if latest_kospi_csv() and os.path.exists(FUNDAMENTALS_CSV) and os.path.exists(FINANCIALS_CSV):
@@ -476,6 +579,9 @@ def main():
 
     with tab3:
         dm_tab()
+
+    with tab4:
+        check_tab()
 
     st.divider()
     st.caption("투자 권유가 아닌 학습용 프로젝트입니다. 과거 결과는 미래 수익을 보장하지 않습니다.")
