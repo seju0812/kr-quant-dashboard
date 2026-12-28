@@ -605,13 +605,23 @@ def krx_raw_path(code, month_end):
     return cache_file(f"krxraw_{code}_{start}_{end}.json.gz"), start, end
 
 
+class VanishedFetchError(SystemExit):
+    """KRX 원래 종가 조회 실패. '자료 없음'(−100%)으로 처리하지 않고 멈춘다."""
+
+
 def load_krx_raw(code, month_end):
-    """KRX 개별종목 원래 종가 [[날짜, 종가, 거래량], ...] (월말부터 1년). 아직 안 받았으면 None (빈 결과도 저장돼 있음)."""
+    """KRX 개별종목 원래 종가 [[날짜, 종가, 거래량], ...] (월말부터 1년). 아직 안 받았으면 None.
+    조회는 됐는데 자료가 없으면 [] (진짜 자료 없음). 조회 실패로 저장된 예전 캐시(note '조회 실패')면 멈춘다:
+    실패를 자료 없음으로 보면 −100%가 되기 때문 (2026-12-28 수정)."""
     path, _, _ = krx_raw_path(code, month_end)
     if not os.path.exists(path):
         return None
     with gzip.open(path, "rt", encoding="utf-8") as f:
-        return json.load(f)["rows"]
+        d = json.load(f)
+    if str(d.get("note", "")).startswith("조회 실패"):
+        raise VanishedFetchError(f"{code} {month_end}: KRX 원래 종가 캐시가 '조회 실패'로 저장돼 있음 ({path}). "
+                                 "자료 없음(−100%)으로 처리하지 않고 멈춥니다. 파일을 확인하고 지운 뒤 --fetch-vanished를 다시 실행하세요.")
+    return d["rows"]
 
 
 def log_received(path):
@@ -627,9 +637,8 @@ def log_received(path):
         w.writerow([os.path.basename(path), _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=9))).isoformat(timespec="seconds")])
 
 
-def fetch_vanished():
-    """OUT_VANISHED_TODO의 행마다 KRX 개별종목 시세(원래 종가)를 딱 1번 조회해 캐시 (빈 결과도 저장 → 다시 조회 안 함)."""
-    todo = pd.read_csv(out(OUT_VANISHED_TODO), dtype={"종목코드": str}, encoding="utf-8-sig")
+def krx_raw_query(code, start, end):
+    """KRX 개별종목 시세(원래 종가) 1번 조회 → ([[날짜, 종가, 거래량], ...], 메모). 실패하면 예외 (잡지 않음)."""
     import contextlib
     import io
     with contextlib.redirect_stdout(io.StringIO()):   # 로그인 안내문(아이디 포함) 숨김
@@ -637,19 +646,34 @@ def fetch_vanished():
         from pykrx.website.krx.market.core import 개별종목시세
         from pykrx.website.krx.market.ticker import get_stock_ticker_isin
     bt.set_request_timeout(bt.REQUEST_TIMEOUT)
+    isin = get_stock_ticker_isin(code)
+    out = 개별종목시세().read(isuCd=isin, strtDd=start, endDd=end, adjStkPrc=1)["output"]
+    rows = [[r["TRD_DD"].replace("/", ""), float(r["TDD_CLSPRC"].replace(",", "")), int(r["ACC_TRDVOL"].replace(",", ""))]
+            for r in out if r["TDD_CLSPRC"].replace(",", "").replace("-", "")]
+    return rows, f"ISIN {isin}"
+
+
+def fetch_vanished(query=None):
+    """OUT_VANISHED_TODO의 행마다 KRX 개별종목 시세(원래 종가)를 1번 조회해 캐시.
+    - 조회가 되면 결과를 저장 (빈 결과도 '조회 성공, 자료 없음'으로 저장 → 정리매매 없음 → −100%).
+    - 조회가 실패하면(예외) 저장하지 않는다. 실패를 '자료 없음'으로 저장하면 −100%가 되기 때문 (2026-12-28 수정).
+      끝까지 본 뒤 실패가 하나라도 있으면 멈춘다 → 다음 단계(clean_data, 채점)로 가지 않는다."""
+    query = query or krx_raw_query
+    todo = pd.read_csv(out(OUT_VANISHED_TODO), dtype={"종목코드": str}, encoding="utf-8-sig")
+    failed = []
     for code, m in todo[["종목코드", "월말"]].itertuples(index=False):
         path, start, end = krx_raw_path(code, m)
         if os.path.exists(path):
             print(f"  {code} {m}: 이미 받음")
             continue
         try:
-            isin = get_stock_ticker_isin(code)
-            out = 개별종목시세().read(isuCd=isin, strtDd=start, endDd=end, adjStkPrc=1)["output"]
-            rows = [[r["TRD_DD"].replace("/", ""), float(r["TDD_CLSPRC"].replace(",", "")), int(r["ACC_TRDVOL"].replace(",", ""))]
-                    for r in out if r["TDD_CLSPRC"].replace(",", "").replace("-", "")]
-            note = f"ISIN {isin}"
-        except Exception as e:  # 조회 실패도 '자료 없음'으로 저장 (한 번만 조회)
-            rows, note = [], f"조회 실패 {type(e).__name__}: {str(e)[:60]}"
+            rows, note = query(code, start, end)
+        except Exception as e:   # 메시지에 아이디 등이 들어갈 수 있어 종류만
+            failed.append((code, m, type(e).__name__))
+            print(f"  {code} {m}: 조회 실패 ({type(e).__name__}) → 저장하지 않음")
+            continue
+        if not rows:
+            note += " (조회 성공, 자료 없음)"
         os.makedirs(os.path.dirname(path), exist_ok=True)   # 없던 캐시는 쓰기 폴더(실시간: live_data/YYYY-MM/cache)에
         with gzip.open(path, "wt", encoding="utf-8") as f:
             json.dump({"rows": sorted(rows), "note": note}, f, ensure_ascii=False)
@@ -657,6 +681,9 @@ def fetch_vanished():
         traded = [r for r in rows if r[0] > start and r[2] > 0]
         print(f"  {code} {m}: {note}, {len(rows)}행, 월말 뒤 거래 {len(traded)}일"
               + (f" ({traded[0][0]}~{traded[-1][0]}, 마지막 종가 {traded[-1][1]:,.0f})" if traded else ""))
+    if failed:
+        raise VanishedFetchError(f"KRX 원래 종가 조회 실패 {len(failed)}건 {failed[:5]}: 저장하지 않았고 멈춥니다. "
+                                 "자료 없음(−100%)으로 처리하지 않습니다. 채점하지 마세요.")
 
 
 def bt_dash(day):

@@ -63,7 +63,20 @@ from dotenv import load_dotenv
 load_dotenv()  # pykrx가 KRX_ID, KRX_PW 환경 변수를 읽으므로 import 전에 불러온다
 warnings.filterwarnings("ignore")
 
-from pykrx import stock  # noqa: E402
+class _LazyStock:
+    """pykrx.stock을 처음 쓸 때 import한다 (pykrx는 import만 해도 KRX에 로그인할 수 있음).
+    BLOCK_PYKRX가 True면 import하지 않고 멈춘다: 실시간 경로는 KRX Open API(krx_openapi.py)만 쓰고,
+    실패해도 조용히 pykrx로 돌아가지 않는다 (LIVE_PLAN.md 9절)."""
+
+    def __getattr__(self, name):
+        if BLOCK_PYKRX:
+            raise KrxError(f"pykrx 사용 금지 경로에서 pykrx.stock.{name}을 부름 (KRX Open API 실패 시 pykrx로 대신하지 않음)")
+        from pykrx import stock as real
+        return getattr(real, name)
+
+
+BLOCK_PYKRX = False
+stock = _LazyStock()
 
 import ttm  # noqa: E402
 from screen import FINANCIAL_PREFIXES, PBR_RATIO, ROE_RATIO, take_highest, take_lowest  # noqa: E402

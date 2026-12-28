@@ -40,7 +40,11 @@ monthly_features.csv : 종목·월말마다
   - 결과 CSV(이름은 연구용과 같음)와 info.json은 live_data/YYYY-MM/, 새 캐시는 live_data/YYYY-MM/cache/.
     krx_cache/와 이전 달 live_data/*/cache/는 읽기만 한다.
   - --last-day: 그달 마지막 거래일. 네이버 달력(삼성전자)의 그달 마지막 거래일과 같아야 하고,
-    그날 20:00(KST, 넥스트레이드 애프터마켓 끝) 전에는 실행하지 않는다.
+    그다음 날 08:00(KST) 전에는 실행하지 않는다 (KRX Open API가 전 거래일 자료를 08:00부터 줌. 넥스트레이드 20:00도 지남).
+  - 종목 목록·시가총액·상장주식수·종목 이름은 KRX Open API(krx_openapi.py, .env의 KRX_OPENAPI_KEY)로 받는다 (2026-12-28 변경).
+    캐시 이름·형식은 예전과 같다 (marketcap_{시장}_{날짜}: {코드: [종가, 시가총액, 상장주식수]}, tickers_{시장}_{날짜}: {코드: 이름}).
+    Open API 원래 응답도 cache/openapi_*에 남긴다. pykrx는 import하지 않고, 쓰려 하면 멈춘다 (backtest.BLOCK_PYKRX).
+    Open API가 실패하면 다시 시도하지 않고 멈춘다 (pykrx로 돌아가지 않음).
   - 네이버 일별은 이전 캐시에 새 달만 이어 붙인다. 이전 캐시 끝 달의 전달 1일부터 같이 받아 겹치는 날짜를 비교하고
     (날짜·수정종가·거래량), 하나라도 다르면(분할·병합 등으로 수정주가가 바뀜) 그 종목은 처음부터 다시 받는다.
     겹치는 기간에 행이 없고(거래 끝남) 이번 달 목록에도 없는 종목은 받지 않고 그대로 쓴다. 결과는 naver_update.csv.
@@ -63,24 +67,28 @@ import time
 import pandas as pd
 
 KST = datetime.timezone(datetime.timedelta(hours=9))
-LAST_DAY_READY = datetime.time(20, 0)   # 마지막 거래일 이 시각(KST, 넥스트레이드 애프터마켓 끝) 뒤에만 실시간 실행
+LIVE_READY = datetime.time(8, 0)   # 실시간: 마지막 거래일 다음 날 이 시각(KST) 뒤에만 실행 (KRX Open API 공개 시각)
 
 
 def early_checks(argv):
     """backtest를 import하면 pykrx가 그 자리에서 KRX에 로그인한다(.env에 아이디가 있으면). 그 전에 할 확인."""
-    if "--offline" in argv:   # 오프라인: 로그인하지 않게 아이디를 비운다 (load_dotenv는 이미 있는 값을 덮지 않음)
+    if "--offline" in argv or "--last-day" in argv:
+        # 오프라인·실시간: pykrx가 로그인하지 않게 아이디를 비운다 (load_dotenv는 이미 있는 값을 덮지 않음).
+        # 실시간은 KRX Open API만 쓰고 pykrx는 import하지 않는다 (configure_live에서 BLOCK_PYKRX).
         os.environ["KRX_ID"] = os.environ["KRX_PW"] = ""
-    elif "--last-day" in argv:
+    if "--last-day" in argv and "--offline" not in argv:
         day = argv[argv.index("--last-day") + 1]
-        ready = datetime.datetime.combine(datetime.date(int(day[:4]), int(day[4:6]), int(day[6:])), LAST_DAY_READY, tzinfo=KST)
+        ready = datetime.datetime.combine(datetime.date(int(day[:4]), int(day[4:6]), int(day[6:])) + datetime.timedelta(days=1),
+                                          LIVE_READY, tzinfo=KST)
         if datetime.datetime.now(KST) < ready:
-            sys.exit(f"{ready:%Y-%m-%d %H:%M} KST 뒤에 실행하세요 (그날 거래가 다 끝난 뒤). KRX 로그인 전이라 아무것도 받지 않았습니다.")
+            sys.exit(f"{ready:%Y-%m-%d %H:%M} KST 뒤에 실행하세요 (KRX Open API가 전 거래일 자료를 08:00부터 줌). 아무것도 받지 않았습니다.")
 
 
 if __name__ == "__main__":
     early_checks(sys.argv)
 
-import backtest as bt  # noqa: E402  pykrx·KRX 로그인·krx_cache 도우미를 같이 쓴다
+import backtest as bt  # noqa: E402  krx_cache 도우미를 같이 쓴다 (pykrx는 처음 쓸 때 import, 실시간은 막음)
+import krx_openapi as ko  # noqa: E402
 import ast
 import gzip
 
@@ -142,7 +150,33 @@ def configure_live(end_month, out, offline):
     others = sorted(d for d in glob.glob(os.path.join(LIVE_ROOT, "*", "cache")) if os.path.normpath(d) != os.path.normpath(bt.KRX_CACHE))
     bt.CACHE_READ_DIRS = [RESEARCH_CACHE] + others[::-1]
     bt.OFFLINE = offline
+    bt.BLOCK_PYKRX = True    # 실시간: pykrx 금지 (Open API 실패 때 조용히 돌아가지 않게)
     bt.cached = received_logger(bt.cached, bt.KRX_CACHE)
+
+
+def krx_caps(day):
+    """그날 {코드: [종가, 시가총액, 상장주식수]}. 실시간은 KRX Open API (캐시 이름·형식은 예전과 같음), 연구용은 예전 그대로."""
+    if not LIVE:
+        return bt.market_caps(day, MARKET)
+
+    def fetch():
+        ko.require_ready(day)
+        return ko.market_caps(day, MARKET, bt.KRX_CACHE, bt.CACHE_READ_DIRS)
+    data = bt.cached(f"marketcap_{MARKET}_{day}", fetch)
+    if not data:
+        raise ko.KrxOpenApiError(f"{day} {MARKET} 시가총액 없음")
+    return data
+
+
+def krx_names(day):
+    """그날 {코드: 이름} (실시간, KRX Open API 종목기본정보의 약명). 캐시 이름은 예전 tickers_{시장}_{날짜}."""
+    def fetch():
+        ko.require_ready(day)
+        return ko.listed_tickers(day, MARKET, bt.KRX_CACHE, bt.CACHE_READ_DIRS)
+    data = bt.cached(f"tickers_{MARKET}_{day}", fetch)
+    if not data:
+        raise ko.KrxOpenApiError(f"{day} {MARKET} 종목 목록 없음")
+    return data
 
 
 RECEIVED_CSV = "received.csv"
@@ -351,14 +385,16 @@ def main():
     # 1) 월말마다 KOSPI 상장 종목과 시가총액 (KRX, 달마다 1번 호출, 캐시)
     listed = {}
     for i, m in enumerate(out_months, 1):
-        listed[m] = bt.market_caps(ends[m], MARKET)     # {종목코드: [종가, 시가총액, 상장주식수]}
+        listed[m] = krx_caps(ends[m])     # {종목코드: [종가, 시가총액, 상장주식수]}
         if i % 24 == 0 or i == len(out_months):
             print(f"  종목 목록 [{i}/{len(out_months)}] {time.time() - started:.0f}초")
     if LIVE:   # 새 상장 종목 이름 (clean_data.py 종류 판단용). KRX 단계를 네이버보다 먼저 끝낸다
         global ACTIVE
         ACTIVE = set(listed[END_MONTH])
         if not bt.OFFLINE:
-            bt.listed_tickers(ends[END_MONTH], MARKET)
+            names = krx_names(ends[END_MONTH])
+            if set(names) != ACTIVE:
+                raise SystemExit(f"KRX Open API 종목기본정보({len(names)})와 일별매매정보({len(ACTIVE)})의 종목이 다릅니다. 멈춤")
     tickers = sorted({t for caps in listed.values() for t in caps})
     todo = [t for t in tickers if not have_series(t)]
     fast, slow = (len(todo) * s / 3600 for s in SECONDS_PER_TICKER)

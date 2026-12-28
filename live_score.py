@@ -207,7 +207,27 @@ def reference_metrics(p, both, end, data):
     return row
 
 
+def vanished_fetch_failures(data):
+    """KRX 원래 종가 캐시(krxraw_*) 중 '조회 실패'로 저장된 것. 실패를 자료 없음(−100%)으로 채점하지 않으려고 본다
+    (예전 clean_data.py --fetch-vanished는 조회 실패도 빈 결과로 저장했음, 2026-12-28 수정)."""
+    dirs = [os.path.join(data, "cache")] + sorted(glob.glob(os.path.join("live_data", "*", "cache"))) + ["krx_cache"]
+    bad = []
+    for d in dict.fromkeys(dirs):
+        for path in glob.glob(os.path.join(d, "krxraw_*.json.gz")):
+            with gzip.open(path, "rt", encoding="utf-8") as f:
+                if str(json.load(f).get("note", "")).startswith("조회 실패"):
+                    bad.append(path)
+    return bad
+
+
+def require_no_fetch_failures(data):
+    bad = vanished_fetch_failures(data)
+    if bad:
+        raise SystemExit(f"KRX 원래 종가 '조회 실패' 캐시 {len(bad)}개 {bad[:3]}: 자료 없음(−100%)과 구분할 수 없어 채점하지 않습니다.")
+
+
 def score(month, data):
+    require_no_fetch_failures(data)
     if not os.path.exists(pred_path(month)):
         raise SystemExit(f"{pred_path(month)}가 없습니다.")
     done = read(RESULTS_CSV)
@@ -235,6 +255,7 @@ def score(month, data):
 
 def resolve(data):
     """pending.csv 중 --data 시점 monthly_clean_all.csv에 정답이 생긴 종목 → pending_resolved.csv, 그달 보정 → results_corrections.csv."""
+    require_no_fetch_failures(data)
     pend = read(PENDING_CSV)
     if pend is None:
         raise SystemExit(f"{PENDING_CSV}가 없습니다 (정답 없는 종목이 아직 없음).")
