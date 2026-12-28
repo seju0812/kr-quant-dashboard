@@ -14,6 +14,7 @@ import csv
 import datetime as dt
 import glob
 import gzip
+import html
 import io
 import json
 import os
@@ -244,6 +245,31 @@ def document_info(xml, blocks):
     return rc.clean(m.group(1)) if m else "", rows if any(p.plain(r["account_nm"]) in p.ASSETS for r in rows) else []
 
 
+SHIP = re.compile(r"선박투자회사")
+BLANK_CHECK = re.compile(r"기업인수목적|스팩(?:\(주\))?$")          # "아인스팩씨엔에스" 같은 일반 회사는 걸리지 않게
+MERGED = re.compile(r"합병\s*등기일?[^가-힣]{0,12}(20\d\d)|(20\d\d)\s*[년.\-/]\s*\d{1,2}\s*[월.\-/]\s*\d{1,2}\s*일?[^.가-힣]{0,5}합병\s*등기")
+
+
+def vehicle(name):
+    """정식 회사 이름으로 본 투자 상품의 종류. 아니면 "" (PROFIT_PLAN.md 5-10절)."""
+    return "선박투자회사" if SHIP.search(name) else "스팩" if BLANK_CHECK.search(name) else "리츠·투자회사" if p.REIT.search(name) else ""
+
+
+def no_sales(rows):
+    """일괄 파일의 손익계산서는 있는데 매출(영업수익)이 없거나 0인가."""
+    pl = [r for r in rows if r["sj_div"] != "BS"]
+    sales = [r for r in pl if re.match(r"(매출액?|영업수익|수익)(\(|$)", re.sub(r"^[^가-힣]+|\s", "", r["account_nm"]))]
+    return bool(pl) and not any(re.search("[1-9]", r["thstrm_amount"] or "") for r in sales)
+
+
+def still_spac(xml, year, rows):
+    """결산일에 아직 스팩이었나: 매출이 없고, 원문에 기업인수목적이 나오고, 합병등기일이 다음 해."""
+    if not xml or not no_sales(rows):
+        return False
+    text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", xml)).replace("&cr;", " "))
+    return "기업인수목적" in text and any(str(year + 1) in m for m in MERGED.findall(text))
+
+
 def build_cell(cell):
     code, year = cell["종목코드"], cell["연도"]
     out = {"연도": year, "종목코드": code, "시장": cell["시장"], "이름": cell["이름"], "제외": cell["제외"], "정정": "", "구분": "", "자료": "",
@@ -256,12 +282,19 @@ def build_cell(cell):
     out["정정"] = "정정" if fixed else ""
     if first:
         out.update({"접수번호": first["rcept_no"], "접수일": first["rcept_dt"]})
+        out["제외"] = vehicle(first["corp_name"])
+        if out["제외"]:
+            out["이름"] = out["이름"] or first["corp_name"]
+            return out
     path = first and need_doc(cell, items) and doc_path(code, year, first["rcept_no"])
     broken = ""
     try:
         xml = read_doc(path) if path else None
     except ValueError:                               # 깨진 글자가 있는 원문은 읽지 않는다 (rc.decode)
         xml, broken = None, ", 원문 글자가 깨짐"
+    if still_spac(xml, year, cell["rows"]):
+        out["제외"] = "결산일에 아직 스팩"
+        return out
     blocks = rc.parse(xml) if xml else None
     if not cell["fs"]:
         if not any(re.search(rf"사업보고서\s*\({year}\.12\)", x["report_nm"]) for x in items):

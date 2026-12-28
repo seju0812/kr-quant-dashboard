@@ -82,8 +82,8 @@ def test_day_limit():
             f.COUNT = old
 
 
-FIRST = {"report_nm": "사업보고서 (2016.12)", "rcept_no": "20170331000001", "rcept_dt": "20170331"}
-FIX = {"report_nm": "[기재정정]사업보고서 (2016.12)", "rcept_no": "20170526000001", "rcept_dt": "20170526"}
+FIRST = {"report_nm": "사업보고서 (2016.12)", "rcept_no": "20170331000001", "rcept_dt": "20170331", "corp_name": "가"}
+FIX = {"report_nm": "[기재정정]사업보고서 (2016.12)", "rcept_no": "20170526000001", "rcept_dt": "20170526", "corp_name": "가"}
 
 
 def test_need_doc():
@@ -120,6 +120,23 @@ def test_broken_document_is_unknown():
         finally:
             f.read_list, f.doc_path = old
     assert r["상태"] == p.UNKNOWN and "깨짐" in r["설명"] and r["점수"] == ""
+
+
+def test_vehicle():
+    assert f.vehicle("하이골드오션8호국제선박투자회사") == "선박투자회사" and f.vehicle("케이프이에스제4호기업인수목적") == "스팩"
+    assert f.vehicle("에이위탁관리부동산투자회사") == "리츠·투자회사"
+    assert not any(f.vehicle(n) for n in ("블리츠웨이", "인프라웨어", "두산인프라코어", "롯데지주", "엠벤처투자", "한국토지신탁", "한국자원투자개발", "아인스팩씨엔에스"))
+
+
+def test_still_spac():
+    def pl(*v):
+        return [{"sj_div": "IS", "account_nm": n, "thstrm_amount": a} for n, a in v]
+    none, some = pl(("영업수익", "0"), ("이자수익", "5")), pl(("Ⅰ. 수익(매출액)", "100"))
+    assert f.no_sales(none) and not f.no_sales(some) and not f.no_sales([])
+    after = "<P>가기업인수목적 주식회사와 2017년 1월 12일 합병등기를 완료</P>"
+    assert f.still_spac(after, 2016, none) and not f.still_spac(after, 2016, some) and not f.still_spac(after, 2017, none)
+    assert f.still_spac("<P>기업인수목적</P><TD>합병등기일</TD><TD>2017-01-12</TD>", 2016, none)
+    assert not f.still_spac("<P>2017년 1월 12일 합병등기</P>", 2016, none) and not f.still_spac(None, 2016, none)
 
 
 if __name__ == "__main__":
