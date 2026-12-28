@@ -31,3 +31,6 @@ krx_cache/
 !live/*.csv
 # 실시간용 데이터 (원본 시세·캐시, live_data/YYYY-MM/): 올리지 않음
 live_data/
+
+# DART 사업보고서 원문 (report_change.py --fetch가 받음): 올리지 않음
+report_cache/
