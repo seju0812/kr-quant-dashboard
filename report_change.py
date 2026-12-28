@@ -64,9 +64,12 @@ TEXT_COMPANIES = {
     "060540": ("00379229", "에스에이티", "코스닥·작은 회사", "정밀기기"),
     "057880": ("00410739", "푸른소나무", "코스닥, 나중에 상장폐지", "DART 업종코드 872"),
 }
+# 마지막 글 비교 시험 (REPORT_CHANGE_PLAN.md 23절). 규칙을 커밋한 뒤 난수로 뽑아 채운다
+LAST_COMPANIES = {
+}
 OLD_PAIRS = ((2016, 2017), (2020, 2021))
-MAX_OLD_REPORTS = 20
-ALL_COMPANIES = {**COMPANIES, **OLD_COMPANIES, **NEW_COMPANIES, **TEXT_COMPANIES}
+MAX_OLD_REPORTS = 40
+ALL_COMPANIES = {**COMPANIES, **OLD_COMPANIES, **NEW_COMPANIES, **TEXT_COMPANIES, **LAST_COMPANIES}
 UNKNOWN = "확인 불가"
 
 
@@ -268,7 +271,7 @@ def parse(xml):
     return annotate(blocks)
 
 
-HEAD = re.compile(r"^(\d{1,2}|[가-하])\s?([.)])\s?([^\d\s].*)$")     # '3. 제목', '3 )제목', '31 . 제목', '가. 제목'
+HEAD = re.compile(r"^(?:[-–·•ㆍ]\s?)?(\d{1,2}|\d \d(?=\s?\.)|[가-하])\s?([.)])\s?([^\d\s].*)$")     # '3. 제목', '3 )제목', '31 . 제목', '4 7. 제목', '- 가. 제목'
 HEAD_PAREN = re.compile(r"^\((\d{1,2})(\))\s?\.?\s?([^\d\s].*)$")     # '(3) 제목', '(3). 제목'
 ORDER = "가나다라마바사아자차카타파하"
 
@@ -282,10 +285,11 @@ def heading(b):
         return (int(m.group(1)), "(수)", re.sub(r"\s", "", (line or m).group(3))[:30]) if int(m.group(1)) else None
     if not (m := HEAD.match(b["text"])):
         return None
-    no = int(m.group(1)) if m.group(1).isdigit() else ORDER.find(m.group(1)) + 1
+    mark = m.group(1).replace(" ", "")
+    no = int(mark) if mark.isdigit() else ORDER.find(mark) + 1
     line = HEAD.match(b.get("line", ""))
     title = re.sub(r"\s", "", (line or m).group(3))[:30]
-    return (no, ("수" if m.group(1).isdigit() else "가") + m.group(2), title) if no else None
+    return (no, ("수" if mark.isdigit() else "가") + m.group(2), title) if no else None
 
 
 UNIT_WORDS = (("조원", 10**12), ("억원", 10**8), ("백만원", 10**6), ("천원", 1000), ("원", 1))
@@ -413,40 +417,86 @@ def section(blocks, *words):
     return [b for b in blocks if any(all(w in t for w in words) for t in b["path"])]
 
 
-def part(blocks, chapter, title, stop=None, paren=False):
-    """옛 목차: chapter 장 안에서 번호 붙은 제목에 title이 들어간 부분. 같은 모양의 다음 번호가 나오면 끝난다.
-    '(3) 제목' 꼴은 보통 작은 제목이라, '3. 제목' 꼴로 하나도 못 찾았을 때만 본다."""
+# DART 서식의 표준 항목 이름 (띄어쓰기 없앤 제목의 처음). 소송 글이나 위험 관리 글 안에는 나올 수 없는 다른 항목이다.
+OTHER_LEGAL = re.compile(r"(?:그밖의|기타)?(?:제[재제](?:현황|등|사항|조치|$)|(?:공시서류)?작성기준일이?후|(?:공모|사모)(?:및사모)?자금의?사용|직접금융자금|"
+                         r"외국지주회사|합병등의?사후|중소기업(?:기준|확인|검토)|녹색(?:경영|기술|기업)|보호예수|정부의?인증|기업인수목적회사)")
+OTHER_RISK = re.compile(r"(?:경영상의?)?주요계약|연구개발(?:활동|조직|담당|비용|실적|$)|(?:그밖에|그밖의|기타)투자의사결정|기업인수목적회사|지적재산권|"
+                        r"수주(?:상황|현황)|매출(?:실적|에관한|및수주)|생산(?:설비|및설비)|주요(?:제품|원재료)")
+OTHER_DERIV = re.compile(r"(?:신용)?파생(?:금융)?상품|풋백옵션|파생거래")     # 옛 목차에서 '위험관리'와 같은 단계의 제목일 때만 다른 항목
+INLINE = re.compile(r"(?<=\s)(\d{1,2}|[가-하])\s?([.)])\s?(?=[^\d\s])")
+TITLE_LEN = 40
+
+
+def bare(b):
+    """제목 줄의 글에서 글머리와 번호를 떼고 띄어쓰기를 없앤 것."""
+    return re.sub(r"\s", "", re.sub(r"^(?:\d{1,2}_|[-–·•ㆍ<\[【(]?\s?(?:\d{1,2}|[가-하])\s?[.)]+|[-–·•ㆍ■□○●◆▶※<\[【]+)\s?", "", b.get("line") or b.get("text", "")))
+
+
+def is_other(title, shape, on, item):
+    """제목(띄어쓰기 없음)이 item이 아닌 다른 항목의 것인가. shape·on은 (번호, 모양)."""
+    if item == "소송":
+        return bool(OTHER_LEGAL.match(title)) and not re.search("소송|취소", title[:TITLE_LEN])
+    return bool(OTHER_RISK.match(title) or (OTHER_DERIV.match(title) and shape and shape[1] == on[1] and shape[0] > on[0]))
+
+
+def other_at(b, on, item):
+    """이 문단에서 다른 항목이 시작되는 글자 위치. 없으면 None. 문단 맨 앞이면 0, 줄바꿈 없이 문단 속에 붙어 있으면 그 자리."""
+    if "text" not in b:
+        return None
+    h = heading(b)
+    line = bare(b)
+    if (h and is_other(h[2], h[:2], on, item)) or (not h and len(line) <= TITLE_LEN and not re.search(r"(?:다|음|함)\.?$", line) and is_other(line, None, on, item)):
+        return 0
+    for m in INLINE.finditer(b["text"]):
+        mark = m.group(1)
+        no = int(mark) if mark.isdigit() else ORDER.find(mark) + 1
+        if is_other(re.sub(r"\s", "", b["text"][m.end():m.end() + 60]), (no, ("수" if mark.isdigit() else "가") + m.group(2)), on, item):
+            return m.start()
+    return None
+
+
+def part(blocks, chapter, title, item, paren=False, doubt=None):
+    """옛 목차: chapter 장 안에서 번호 붙은 제목에 title이 들어간 부분. 같은 모양의 다음 번호나 다른 항목의 제목이 나오면 끝난다.
+    '(3) 제목' 꼴은 보통 작은 제목이라, '3. 제목' 꼴로 하나도 못 찾았을 때만 본다. 끝나는 제목 없이 장이 끝나면 doubt에 적는다."""
     out, on = [], None
     for b in blocks:
         if not b["path"] or not re.search(chapter, b["path"][0]):
+            if on and doubt is not None:
+                doubt.append("끝나는 제목을 못 찾음")
             on = None
             continue
         h = heading(b)
         if on and h and h[1] == on[1] and on[0] < h[0] <= on[0] + 2:
             on = None
+        at = other_at(b, on, item) if on else None
+        if at == 0:
+            on = None
         if not on and h and (h[1] == "(수)") == paren and re.search(title, h[2]):
-            on = h
-        if on and stop and "text" in b and (m := re.search(stop, b["text"])):      # 다음 제목이 줄바꿈 없이 같은 문단에 붙어 있음
-            if b["text"][:m.start()].strip():
-                out.append({**b, "text": b["text"][:m.start()].strip()})
+            on, at = h, other_at(b, h, item)
+        if on and at:
+            out.append({**b, "text": b["text"][:at].strip()})
             on = None
             continue
         if on and not b.get("title"):
             out.append(b)
-    return out or ([] if paren else part(blocks, chapter, title, stop, True))
+    if on and doubt is not None:
+        doubt.append("끝나는 제목을 못 찾음")
+    return out or ([] if paren else part(blocks, chapter, title, item, True, doubt))
 
 
-def loose_legal(blocks):
+def loose_legal(blocks, doubt=None):
     """번호가 없는 '중요한 소송사건' 제목부터 제재·공모자금 같은 다음 제목 전까지 (옛 목차에서 번호 붙은 제목을 못 찾았을 때)."""
     out, on = [], False
     for b in blocks:
         if not b["path"] or "그 밖에 투자자" not in b["path"][0]:
+            if on and doubt is not None:
+                doubt.append("끝나는 제목을 못 찾음")
             on = False
             continue
         line = re.sub(r"\s", "", b.get("line", ""))
-        if len(line) <= 40 and re.search(r"소송사건|우발채무|우발부채", line):
+        if len(line) <= TITLE_LEN and re.search(r"소송사건|우발채무|우발부채", line):
             on = True
-        elif len(line) <= 40 and re.search(r"제재|작성기준일이후|자금의사용|중소기업|합병등", line):
+        elif len(line) <= TITLE_LEN and (re.search(r"제재|작성기준일이후|자금의사용|중소기업|합병등", line) or is_other(bare(b), None, None, "소송")):
             on = False
         if on and not b.get("title"):
             out.append(b)
@@ -492,9 +542,12 @@ def note_heads(body):
     return out[::-1]
 
 
-def note(blocks, words):
+NEXT_NOTE = re.compile(r"특수관계자|보고기간(?:후|이후)|현금흐름|주당(?:순)?(?:이익|손익)|영업부문|부문별|부문정보|매각예정|중단영업|사업결합|배당금|자본금|이익잉여금|법인세|재무제표의?승인")
+
+
+def note(blocks, words, doubt=None):
     """주석에서 제목에 words 중 하나가 들어간 주석. 제목이 목차에 있는 형식과, 본문 문단 '32. 우발상황…'인 형식 둘 다 찾는다.
-    못 찾으면 None."""
+    못 찾으면 None. 다음 주석 번호가 건너뛰었거나 뒤 번호의 다른 주석 제목이 안에 있으면 doubt에 적는다."""
     body, _ = notes(blocks)
     found = [b for b in body if any(any(w in t.replace(" ", "") for w in words) and NOTE_HEAD.match(t) and "재무제표 주석" not in t
                                     for t in b["path"])]
@@ -503,24 +556,87 @@ def note(blocks, words):
     out, heads = [], note_heads(body)
     if len(heads) < 5:       # 줄기가 이보다 짧으면 주석 제목을 알아본 것이 아니다
         return None
-    for (i, _, title), end in zip(heads, [h[0] for h in heads[1:]] + [len(body)]):
+    for (i, no, title), (end, after) in zip(heads, [h[:2] for h in heads[1:]] + [(len(body), None)]):
         if any(w in title for w in words):
             out += body[i:end]
+            if doubt is not None:
+                if after and after > no + 1:
+                    doubt.append(f"다음 주석 {no + 1}번 제목을 못 찾음")
+                for b in body[i + 1:end]:
+                    m = re.match(r"(\d ?\d|\d)\s?[.:,]?\s?(?=[가-힣])", b.get("line", "") if len(b.get("line", "")) <= TITLE_LEN else "")
+                    if m and int(m.group(1).replace(" ", "")) > no and NEXT_NOTE.match(re.sub(r"\s", "", b["line"][m.end():])):
+                        doubt.append("다른 주석의 제목이 안에 있음")
     return out or None
 
 
-def item_blocks(blocks):
-    """항목별 (본문 블록 목록 또는 None, 찾은 곳 이름들). 새 목차(2022년 접수분부터)를 먼저, 없으면 옛 목차에서 찾는다."""
-    out = {}
-    legal = section(blocks, "우발부채 등에 관한 사항") or part(blocks, "그 밖에 투자자", "소송|우발", r"\d{1,2}\s?[.)]\s?제재\s?(?:현황|등)") or loose_legal(blocks)
-    legal_note = note(blocks, ("우발", "소송", "계류")) or note(blocks, ("약정",))
-    out["소송·우발부채"] = {"본문": legal or None, "주석": legal_note}
-    out["위험 관리"] = {"본문": section(blocks, "위험관리 및 파생거래") or part(blocks, "사업의 내용", "위험관리")
-                    or part(blocks, "사업의 내용", "시장위험") or None,
-                    "주석": note(blocks, ("재무위험관리", "금융위험관리")) or note(blocks, ("위험관리",))}
-    out["임원 변경"] = {"본문": section(blocks, "임원 및 직원", "현황") or None}
-    out["경영진단"] = {"본문": section(blocks, "이사의 경영진단") or None}
-    return out
+def item_blocks(blocks, doubts=None):
+    """항목별 (본문 블록 목록 또는 None, 찾은 곳 이름들). 새 목차(2022년 접수분부터)를 먼저, 없으면 옛 목차에서 찾는다.
+    doubts(dict)를 주면 읽은 범위가 수상한 (항목, 자리)에 이유 목록을 적는다."""
+    def first(key, *tries):
+        for t in tries:
+            why = []
+            if got := t(why):
+                if why and doubts is not None:
+                    doubts[key] = sorted(set(why))
+                return got
+        return None
+
+    def old_risk(title):
+        def go(d):
+            if got := part(blocks, "사업의 내용", title, "위험", doubt=d):
+                got = lead_in(blocks, got)
+                if outside(blocks, got, "사업의 내용", "시장위험|위험관리"):
+                    d.append("같은 항목의 제목이 범위 밖에 남아 있음")
+            return got
+        return go
+    legal, risk = "소송·우발부채", "위험 관리"
+    return {
+        legal: {"본문": first((legal, "본문"), lambda d: section(blocks, "우발부채 등에 관한 사항"),
+                            lambda d: part(blocks, "그 밖에 투자자", "소송|우발", "소송", doubt=d), lambda d: loose_legal(blocks, d)),
+                "주석": first((legal, "주석"), lambda d: note(blocks, ("우발", "소송", "계류"), d), lambda d: note(blocks, ("약정",), d))},
+        risk: {"본문": first((risk, "본문"), lambda d: section(blocks, "위험관리 및 파생거래"),
+                           old_risk("위험관리"), old_risk("시장위험")),
+               "주석": first((risk, "주석"), lambda d: note(blocks, ("재무위험관리", "금융위험관리"), d), lambda d: note(blocks, ("위험관리", "위험의관리"), d))},
+        "임원 변경": {"본문": section(blocks, "임원 및 직원", "현황") or None},
+        "경영진단": {"본문": section(blocks, "이사의 경영진단") or None}}
+
+
+def lead_in(blocks, got):
+    """위험 관리 글 바로 앞에 붙은 '가. 주요 시장위험' 같은 윗제목 줄을 범위에 넣는다."""
+    pos = {id(b): i for i, b in enumerate(blocks)}
+    i = pos.get(id(got[0]))
+    while i and not blocks[i - 1].get("title") and (h := heading(blocks[i - 1])) and re.search("시장위험|위험관리", h[2]) and len(bare(blocks[i - 1])) <= TITLE_LEN:
+        i -= 1
+        got = [blocks[i]] + got
+    return got
+
+
+def outside(blocks, got, chapter, mine):
+    """같은 장에서 읽은 범위 밖에 남아 있는 같은 항목의 제목 줄이 있는가 (덜 읽었거나 엉뚱한 작은 제목을 읽었을 수 있음)."""
+    inside, texts = {id(b) for b in got}, [b["text"] for b in got if b.get("text")]
+    return any("text" in b and b["path"] and chapter in b["path"][0] and id(b) not in inside and (h := heading(b)) and re.search(mine, h[2])
+               and len(bare(b)) <= TITLE_LEN and not any(b["text"].startswith(t) for t in texts) for b in blocks)
+
+
+LONG_GAP = 3     # 두 해 글 길이가 이 배수 넘게 다르면 범위를 다시 확인한다 (길이만으로 버리지 않는다)
+
+
+def recheck(blocks, got, item, place):
+    """길이가 크게 달라졌을 때만 하는 더 꼼꼼한 확인. 같은 장에서 읽은 범위 밖에 같은 항목의 제목이 남아 있거나(덜 읽음),
+    범위 안에 다른 항목 이름이 든 제목 줄이 있으면(더 읽음) 이유를 돌려준다. 목차에 있는 제목으로 찾은 항목은 끝이 분명하므로 보지 않는다."""
+    if item not in ITEMS[:2]:
+        return []
+    if place == "주석":
+        return ["다른 주석의 제목이 안에 있음"] if any(re.fullmatch(rf"(?:{NEXT_NOTE.pattern})\S{{0,12}}", bare(b)) and not re.match(r"\d{1,2}\s?[-.]\s?\d", b["line"])
+                                             for b in got if b.get("line") and not b.get("title")) else []
+    if section(blocks, "우발부채 등에 관한 사항" if item == ITEMS[0] else "위험관리 및 파생거래"):
+        return []
+    chapter, mine, other = (("그 밖에 투자자", r"소송(?:사건|의?현황)|우발(?:채무|부채)", OTHER_LEGAL) if item == ITEMS[0]
+                            else ("사업의 내용", r"시장위험|위험관리", OTHER_RISK))
+    why = ["같은 항목의 제목이 범위 밖에 남아 있음"] if outside(blocks, got, chapter, mine) else []
+    if any((h := heading(b)) and len(h[2]) < 30 and other.search(h[2]) and not re.search("소송|위험", h[2]) for b in got if "text" in b):
+        why.append("다른 항목 이름이 든 제목이 안에 있음")
+    return why
 
 
 # ---------- 글 비교 ----------
@@ -1228,7 +1344,8 @@ def compare(old, new, company, year=YEARS[1], rates=None):
     company = tuple([company] if isinstance(company, str) else company)
     was, company = company + affiliates(old), company + affiliates(new)
     res = {"환율": rates or {}, "항목": {}, "자본총계": equity(new), "작년 자본총계": equity(old)}
-    io, in_ = item_blocks(old), item_blocks(new)
+    do, dn = {}, {}
+    io, in_ = item_blocks(old, do), item_blocks(new, dn)
     for item in ITEMS:
         for place in in_[item]:
             a, b = io[item][place], in_[item][place]
@@ -1237,6 +1354,13 @@ def compare(old, new, company, year=YEARS[1], rates=None):
                                           + "올해" * (b is None) + " 보고서에서 못 찾음"}
                 continue
             sa, sb = sentences(a), sentences(b)
+            la, lb = (sum(len(mask(s)) for s in x) for x in (sa, sb))
+            far = max(la, lb) > LONG_GAP * min(la, lb)
+            why = [f"{when} {w}" for when, d, bl, got in (("작년", do, old, a), ("올해", dn, new, b))
+                   for w in d.get((item, place), []) + (recheck(bl, got, item, place) if far else [])]
+            if why:
+                res["항목"][(item, place)] = {"상태": UNKNOWN, "이유": "읽은 범위가 수상함: " + ", ".join(why)}
+                continue
             if not sa or not sb:
                 res["항목"][(item, place)] = {"상태": "글 없음", "이유": "제목은 있으나 비교할 문장이 없음 (표만 있거나 해당사항 없음)"}
                 continue
@@ -1438,19 +1562,21 @@ if __name__ == "__main__":
     ap.add_argument("--new", action="store_true", help="합격선 시험 5곳의 옛 보고서 비교")
     ap.add_argument("--fetch-text", action="store_true", help="글 비교 시험 5곳의 옛 보고서 받기")
     ap.add_argument("--text", action="store_true", help="글 비교 시험 5곳의 옛 보고서 비교")
+    ap.add_argument("--fetch-last", action="store_true", help="마지막 글 비교 시험 10곳의 옛 보고서 받기")
+    ap.add_argument("--last", action="store_true", help="마지막 글 비교 시험 10곳의 옛 보고서 비교")
     ap.add_argument("--check", action="store_true", help="티에이치엔 정답 확인")
     ap.add_argument("--full", action="store_true", help="새 글·사라진 글 원문까지")
     ap.add_argument("--code", choices=list(ALL_COMPANIES), help="한 회사만")
     args = ap.parse_args()
-    if args.fetch or args.fetch_old or args.fetch_new or args.fetch_text:
+    if args.fetch or args.fetch_old or args.fetch_new or args.fetch_text or args.fetch_last:
         try:
-            fetch_all() if args.fetch else fetch_old(TEXT_COMPANIES if args.fetch_text else NEW_COMPANIES if args.fetch_new else OLD_COMPANIES)
+            fetch_all() if args.fetch else fetch_old(LAST_COMPANIES if args.fetch_last else TEXT_COMPANIES if args.fetch_text else NEW_COMPANIES if args.fetch_new else OLD_COMPANIES)
         except FetchError as e:
             sys.exit(str(e))
     elif args.check:
         sys.exit(0 if check_thn() else 1)
-    elif args.old or args.new or args.text:
-        for c in ([args.code] if args.code else TEXT_COMPANIES if args.text else NEW_COMPANIES if args.new else OLD_COMPANIES):
+    elif args.old or args.new or args.text or args.last:
+        for c in ([args.code] if args.code else LAST_COMPANIES if args.last else TEXT_COMPANIES if args.text else NEW_COMPANIES if args.new else OLD_COMPANIES):
             for pair in OLD_PAIRS:
                 if all(filings(c, y) for y in pair):
                     show(c, args.full, pair)

@@ -500,6 +500,64 @@ def test_old_section_with_parenthesis_heading():
     assert "환율 위험" in text and "해당사항" not in text
 
 
+def risk_body(*lines):
+    d = {}
+    got = rc.item_blocks(old_report(ii=p(*lines)), d)["위험 관리"]["본문"]
+    return " ".join(b["text"] for b in got or []), d.get(("위험 관리", "본문"))
+
+
+def test_range_ends_at_other_item_even_if_number_jumps():
+    # 작은 제목에서 시작해 번호가 크게 뛰어도, 다른 항목의 표준 이름이 나오면 끝난다. 바로 앞 윗제목은 같이 읽는다
+    text, doubt = risk_body("가. 주요 시장위험", "1. 연결기준 위험관리", "환율 위험입니다.", "7. 파생상품 거래 현황", "없음", "9. 연구개발활동", "연구소입니다.")
+    assert "주요 시장위험" in text and "환율" in text and "파생" not in text and "연구소" not in text and not doubt
+    # 회사가 위험관리 안에 작은 제목으로 넣은 파생상품은 그대로 둔다
+    text, doubt = risk_body("6. 시장위험과 위험관리", "환율 위험입니다.", "나. 파생상품 거래 현황", "선물환입니다.", "7. 경영상의 주요계약 등", "없음")
+    assert "선물환" in text and "주요계약" not in text and not doubt
+
+
+def test_range_ends_at_heading_inside_paragraph():
+    text, _ = risk_body("6. 시장위험과 위험관리", "3. 위험은 재무팀에서 관리합니다. 7. 파생상품 및 풋백옵션 등 거래현황", "선물환입니다.", "8. 연구개발활동", "연구소")
+    assert "재무팀" in text and "풋백" not in text and "선물환" not in text
+
+
+def test_legal_range_stops_at_unrelated_items():
+    b = old_report(xi=p("2. 우발채무 등", "(1) 소송사건", "가나다 소송입니다.", "(6) 공모자금의 사용내역", "사채 자금입니다.", "(9) 합병 등의 사후 정보", "합병입니다."))
+    text = " ".join(x["text"] for x in rc.item_blocks(b)["소송·우발부채"]["본문"])
+    assert "가나다" in text and "사채" not in text and "합병" not in text
+    b = old_report(xi=p("다. 중요한 소송사건", "가나다 소송입니다.", "- 라. 견질 또는 담보용 어음ㆍ수표 현황", "어음입니다.", "아. 제재현황", "없음"))
+    text = " ".join(x["text"] for x in rc.item_blocks(b)["소송·우발부채"]["본문"])
+    assert "가나다" in text and "어음" not in text
+
+
+def test_split_note_number_is_a_heading():
+    assert rc.heading({"text": "4 7. 중단영업"})[0] == 47 and rc.heading({"text": "- 라. 견질 현황"})[:2] == (4, "가.")
+    assert rc.heading({"text": "1 2 가지 방법"}) is None
+
+
+def test_suspicious_range_is_unknown():
+    # 끝나는 제목이 없으면 점수 대신 확인 불가
+    text, doubt = risk_body("6. 시장위험과 위험관리", "환율 위험입니다.")
+    assert text and doubt == ["끝나는 제목을 못 찾음"]
+    good = p("6. 시장위험과 위험관리", "환율이 오르면 손실이 생길 수 있어 재무팀에서 매달 점검합니다. " * 6, "7. 경영상의 주요계약 등", "없음")
+    bad = p("6. 시장위험과 위험관리", "환율이 오르면 손실이 생길 수 있어 재무팀에서 매달 점검합니다. " * 6)
+    x = rc.compare(old_report(ii=good), old_report(ii=bad), "가", 2017, {})["항목"][("위험 관리", "본문")]
+    assert x["상태"] == rc.UNKNOWN and "올해 끝나는 제목" in x["이유"], x
+    assert rc.compare(old_report(ii=good), old_report(ii=good), "가", 2017, {})["항목"][("위험 관리", "본문")]["상태"] == "비교함"
+
+
+def test_length_change_alone_is_kept():
+    words = ["환율", "금리", "유가", "신용", "유동성", "주가", "원료", "거래처", "수출", "차입"]
+    short = p("6. 시장위험과 위험관리", *[f"{w} 변동에 대비해 재무팀이 매달 {w} 손익을 점검합니다." for w in words[:7]], "7. 경영상의 주요계약 등", "없음")
+    many = [f"{a}와 {b} 변동이 겹치면 {a} 손실이 커져 이사회가 {b} 한도를 따로 정합니다." for a in words for b in words if a != b]
+    long = p("6. 시장위험과 위험관리", *many, "7. 경영상의 주요계약 등", "없음")
+    key = ("위험 관리", "본문")
+    x = rc.compare(old_report(ii=short), old_report(ii=long), "가", 2017, {})["항목"][key]
+    assert x["상태"] == "비교함" and x["닮음"], x          # 길어졌다는 이유만으로 버리지 않는다
+    odd = p("6. 시장위험과 위험관리", *many, "다. 신제품 연구개발활동", "연구소입니다.", "7. 경영상의 주요계약 등", "없음")
+    x = rc.compare(old_report(ii=short), old_report(ii=odd), "가", 2017, {})["항목"][key]
+    assert x["상태"] == rc.UNKNOWN and "다른 항목" in x["이유"], x
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in list(globals().items()) if k.startswith("test_")]
     for name, fn in tests:
