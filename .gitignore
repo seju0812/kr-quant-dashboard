@@ -34,3 +34,6 @@ live_data/
 
 # DART 사업보고서 원문 (report_change.py --fetch가 받음): 올리지 않음
 report_cache/
+
+# 총이익 자료 시험 (profit_data.py --fetch가 받음): 올리지 않음
+profit_cache/

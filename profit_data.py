@@ -1,0 +1,358 @@
+"""총이익 ÷ 자산총계 자료 시험 (PROFIT_PLAN.md). DART만 쓴다. 주가와 수익률은 읽지 않는다.
+
+  점수 = 매출총이익 ÷ 자산총계. 매출총이익이 없으면 매출액 − 매출원가. 매출원가를 따로 적지 않으면 '확인 불가'.
+  python profit_data.py --fetch   시험 30곳(PICKS) 자료 받기 (요청 수를 profit_cache/requests.txt에 적고 LIMIT에서 멈춤)
+  python profit_data.py --run     60칸 계산해서 profit_test.csv에 저장
+"""
+import argparse
+import csv
+import glob
+import gzip
+import json
+import os
+import re
+import sys
+import zipfile
+import io
+
+import report_change as rc
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CACHE = os.path.join(HERE, "profit_cache")       # 이번에 받은 것. git에 올리지 않음
+OLD_CACHE = os.path.join(HERE, "dart_cache")     # 전에 받아 둔 재무제표 (읽기만)
+LIMIT = 148                                      # 이번 작업에서 쓸 DART 요청 수
+UNKNOWN = "확인 불가"
+NO_COGS, NO_API, GONE, OTHER = "매출원가 없음", "API에 자료 없음", "상장폐지", "기타"
+
+GROSS = {"매출총이익", "매출총손익", "매출총손실"}
+SALES = {"매출액", "매출", "수익(매출액)", "매출및지분법손익", "영업수익"}
+COGS = {"매출원가"}
+ASSETS = {"자산총계", "총자산", "자산"}
+
+
+# ---------- 계산 ----------
+
+def plain(name):
+    """계정 이름에서 띄어쓰기, 앞 번호(Ⅲ. III. 3.), 뒤의 (손실)·(주석…)을 뗀다. '수익(매출액)'은 그대로."""
+    s = re.sub(r"\s", "", name or "")
+    s = re.sub(r"^(?:[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX]+|\d{1,2})[.．)]", "", s)
+    return re.sub(r"\((?:손실|주석?[\d,.~주석]*|연결)\)", "", s)
+
+
+def amount(row):
+    t = (row.get("thstrm_amount") or "").replace(",", "").strip()
+    return int(t) if re.fullmatch(r"-?\d+", t) else None
+
+
+def pick(rows, statements, names):
+    """이름이 names인 줄의 금액들 (겹치면 하나로). 손익계산서(IS)에 있으면 포괄손익계산서(CIS)는 보지 않는다."""
+    for sj in statements:
+        got = {v for r in rows if r["sj_div"] == sj and plain(r["account_nm"]) in names and (v := amount(r)) is not None}
+        if got:
+            return got
+    return set()
+
+
+def near(a, b):
+    """표시 단위(백만원) 반올림만큼은 같다고 본다."""
+    return abs(a - b) <= max(2_000_000, abs(b) * 1e-6)
+
+
+def is_financial(rows):
+    """그해 재무상태표에 유동자산 구분이 없으면 금융업으로 본다 (업종 코드의 지금 값을 쓰지 않으려고)."""
+    bs = [r for r in rows if r["sj_div"] == "BS"]
+    return bool(bs) and not any(re.sub(r"\s", "", r["account_nm"]).endswith("유동자산") for r in bs)
+
+
+def measure(rows):
+    """재무제표 줄 → {"상태", "이유", "총이익", "자산", "방법", "재료"}. 이상하면 채우지 않고 확인 불가."""
+    def no(kind, why):
+        return {"상태": UNKNOWN, "이유": kind, "설명": why}
+    if not rows:
+        return no(NO_API, "재무제표 줄이 없음")
+    a = pick(rows, ("BS",), ASSETS)
+    if len(a) != 1:
+        return no(OTHER, f"자산총계가 {len(a)}개")
+    assets = a.pop()
+    debt, eq = pick(rows, ("BS",), {"부채총계"}), pick(rows, ("BS",), {"자본총계"})
+    if len(debt) == 1 and len(eq) == 1 and not near(assets, min(debt) + min(eq)):
+        return no(OTHER, "자산총계가 부채총계+자본총계와 다름")
+    if assets <= 0:
+        return no(OTHER, "자산총계가 0 이하")
+    income = ("IS", "CIS")
+    gross, sales, cogs = pick(rows, income, GROSS), pick(rows, income, SALES), pick(rows, income, COGS)
+    if len(gross) > 1 or len(sales) > 1 or len(cogs) > 1:
+        return no(OTHER, "같은 이름의 다른 금액이 여럿")
+    diff = min(sales) - abs(min(cogs)) if sales and cogs else None
+    if gross:
+        g = min(gross)
+        if diff is not None and not near(g, diff):
+            if not near(-g, diff):            # '매출총손실'을 양수로 적은 경우만 부호를 바꾼다
+                return no(OTHER, "매출총이익이 매출액−매출원가와 다름")
+            g = -g
+        used, how = [("총이익", abs(g))], "매출총이익"
+    elif not cogs:
+        return no(NO_COGS, "매출총이익도 매출원가도 없음")
+    elif diff is None:
+        return no(OTHER, "매출원가는 있으나 매출액을 못 찾음")
+    else:
+        g, how, used = diff, "매출액-매출원가", [("매출액", abs(min(sales))), ("매출원가", abs(min(cogs)))]
+    return {"상태": "찾음", "총이익": g, "자산": assets, "방법": how, "재료": used + [("자산총계", assets)]}
+
+
+ROW_NAMES = {"총이익": GROSS, "매출액": SALES, "매출원가": COGS, "자산총계": ASSETS}
+
+
+def in_document(blocks, what, value):
+    """원문 표에서 이름이 what인 줄의 첫 금액(당기)이 value인가. 원·천원·백만원 표시를 모두 본다."""
+    for b in blocks:
+        if "cells" not in b or not b["cells"] or plain(b["cells"][0]) not in ROW_NAMES[what]:
+            continue
+        for c in b["cells"][1:]:
+            t = re.sub(r"[\s,()△▲-]", "", c)
+            if re.fullmatch(r"\d{3,}", t):
+                if any(abs(value / u - int(t)) <= 1 for u in (1, 1000, 1_000_000) if int(t) * u >= 1_000_000):
+                    return True
+                break
+    return False
+
+
+def score(rows, api_no, first_no, blocks=None):
+    """처음 낸 보고서의 숫자만 쓴다. API가 정정본의 숫자를 주면, 처음 낸 원문에 같은 숫자가 있을 때만 쓴다."""
+    m = measure(rows)
+    if m["상태"] != "찾음" or api_no == first_no:
+        return m
+    if first_no is None or blocks is None:
+        return {"상태": UNKNOWN, "이유": OTHER, "설명": "정정본의 숫자인데 처음 낸 보고서를 확인하지 못함"}
+    miss = [w for w, v in m["재료"] if not in_document(blocks, w, v)]
+    if miss:
+        return {"상태": UNKNOWN, "이유": OTHER, "설명": "정정본의 숫자가 처음 낸 보고서에 없음: " + ", ".join(miss)}
+    return {**m, "방법": m["방법"] + " (정정본, 처음 숫자와 같음)"}
+
+
+def first_filing(items, year):
+    """그 사업연도(12월 결산)에 처음 낸 사업보고서. '[기재정정]…'과 '사업보고서제출기한연장신고서'는 뺀다."""
+    got = [x for x in items if re.fullmatch(rf"사업보고서\s*\({year}\.12\)", x["report_nm"].strip())]
+    return min(got, key=lambda x: x["rcept_no"]) if got else None
+
+
+# ---------- 회사 뽑기 (PROFIT_PLAN.md 7절) ----------
+
+SEED = 20261231
+TARGETS = (2016, 2023)                    # 사업연도
+YEARS = range(2015, 2026)                 # 자료가 있을 수 있는 사업연도
+NOW = "20261130"
+NOT_COMPANY = re.compile(r"스팩|기업인수목적|리츠|부동산투자|위탁관리|인프라|선박투자|증권|은행|보험|생명|화재|카드|캐피탈|금융지주")
+PER_GROUP, POOL = 6, 12
+PICKS = os.path.join(HERE, "profit_picks.csv")
+RESULT = os.path.join(HERE, "profit_test.csv")
+
+
+def caps(market, prefix):
+    """그달 마지막 저장 파일의 {종목코드: 시가총액}. 보통주만. 파일 안의 주가 칸은 읽지 않는다."""
+    path = sorted(glob.glob(os.path.join(HERE, "krx_cache", f"marketcap_{market}_{prefix}*.json.gz")))[-1]
+    with gzip.open(path, "rt", encoding="utf-8") as r:
+        return {k: v[1] for k, v in json.load(r).items() if k.endswith("0") and v[1] > 0}
+
+
+def near_years(listed, targets=TARGETS):
+    """목표 연도마다 가장 가까운 상장 연도 (같으면 이른 해). 두 칸이 같은 해가 되지 않게 한다."""
+    out = []
+    for t in targets:
+        left = [y for y in listed if y not in out]
+        if not left:
+            return None
+        out.append(min(left, key=lambda y: (abs(y - t), y)))
+    return out
+
+
+def counted_get(url, **kw):
+    """요청 수를 파일에 적고 LIMIT을 넘으면 멈춘다."""
+    import requests
+    path = os.path.join(CACHE, "requests.txt")
+    n = int(open(path).read()) if os.path.exists(path) else 0
+    if n >= LIMIT:
+        sys.exit(f"DART 요청 {LIMIT}번에 닿아 멈춥니다")
+    with open(path, "w") as w:
+        w.write(str(n + 1))
+    return requests.get(url, **kw)
+
+
+def saved(name, f, api, **params):
+    """profit_cache에 있으면 읽고, 없으면 한 번 받아 저장한다."""
+    path = os.path.join(CACHE, name + ".json.gz")
+    if not os.path.exists(path):
+        data = json.loads(f.get(api, **params))
+        if data.get("status") not in ("000", "013"):
+            raise rc.FetchError(f"{name}: 상태 {data.get('status')}")
+        with gzip.open(path, "wt", encoding="utf-8") as w:
+            json.dump(data, w, ensure_ascii=False)
+    with gzip.open(path, "rt", encoding="utf-8") as r:
+        return json.load(r)
+
+
+def groups():
+    """[(묶음 이름, 섞은 [(종목코드, [칸 연도 둘])])]. 상장 = 그 사업연도 다음 해 3월 말 목록에 있음."""
+    import random
+    with open(os.path.join(HERE, "corp_codes.csv"), encoding="utf-8-sig") as r:
+        corp = {x["stock_code"]: (x["corp_code"], x["corp_name"]) for x in csv.DictReader(r)}
+    at = {(m, y): caps(m, f"{y + 1}03") for m in ("KOSPI", "KOSDAQ") for y in YEARS}
+    now = set(caps("KOSPI", NOW)) | set(caps("KOSDAQ", NOW))
+    pool = {}
+    for code in sorted({c for a in at.values() for c in a}):
+        if code not in corp or code in rc.ALL_COMPANIES or NOT_COMPANY.search(corp[code][1]):
+            continue
+        listed = [y for y in YEARS if any(code in at[m, y] for m in ("KOSPI", "KOSDAQ"))]
+        if len(listed) < 2 or not (set(listed) & set(TARGETS)):
+            continue
+        base = next(y for y in listed if y >= TARGETS[0] or y == listed[-1])
+        market = "KOSPI" if code in at["KOSPI", base] else "KOSDAQ"
+        order = sorted(at[market, base].values(), reverse=True)
+        rank = order.index(at[market, base][code]) / len(order)
+        size = "큰 회사" if rank < 0.2 else "작은 회사" if rank >= 0.5 else None
+        name = "나중에 상장폐지" if code not in now else f"{'코스피' if market == 'KOSPI' else '코스닥'} {size}" if size else None
+        if name:
+            pool.setdefault(name, []).append((code, near_years(listed)))
+    rnd, out = random.Random(SEED), []
+    for name in ("코스피 큰 회사", "코스피 작은 회사", "코스닥 큰 회사", "코스닥 작은 회사", "나중에 상장폐지"):
+        rnd.shuffle(pool[name])
+        out.append((name, pool[name]))
+    return corp, out
+
+
+def choose():
+    """앞에서부터 PER_GROUP곳씩. 총이익은 보지 않고 금융업·결산월만 걸러 PICKS에 저장한다."""
+    os.makedirs(CACHE, exist_ok=True)
+    f = rc.Fetcher(rc.load_key(), get=counted_get)
+    corp, gs = groups()
+    need = {}
+    for _, g in gs:
+        for code, ys in g[:POOL]:
+            for y in ys:
+                need.setdefault(y, []).append(corp[code][0])
+    bs = {}      # (고유번호, 연도) → {연결/별도: 유동자산 줄이 있나}
+    for y, ks in sorted(need.items()):
+        for r in saved(f"multi_{y}", f, "fnlttMultiAcnt.json", corp_code=",".join(ks), bsns_year=y, reprt_code="11011").get("list", []):
+            if r["sj_div"] == "BS":
+                d = bs.setdefault((r["corp_code"], y), {})
+                d[r["fs_div"]] = d.get(r["fs_div"], False) or r["account_nm"].replace(" ", "") == "유동자산"
+    out = []
+    for name, g in gs:
+        n = 0
+        print(name, "후보", len(g))
+        for code, ys in g[:POOL]:
+            k, nm = corp[code]
+            have = [bs.get((k, y)) for y in ys]
+            why = ""
+            if any(h and not any(h.values()) for h in have):
+                why = "금융업 (유동자산 구분 없음)"
+            elif not any(have):
+                ind = saved(f"company_{k}", f, "company.json", corp_code=k).get("induty_code", "")
+                why = "금융업 (업종 코드)" if ind[:2] in ("64", "65", "66") and ind[:3] != "649" else ""
+            if not why:
+                items = saved(f"list_{code}", f, "list.json", corp_code=k, bgn_de="20160101", end_de="20261227",
+                              pblntf_detail_ty="A001", last_reprt_at="N", page_count=100).get("list", [])
+                if not any(first_filing(items, y) for y in ys):
+                    why = "12월 결산이 아니거나 사업보고서 없음"
+            if why:
+                print("   지나감", code, nm, why)
+                continue
+            for t, y, h in zip(TARGETS, ys, have):
+                out.append({"묶음": name, "종목코드": code, "고유번호": k, "회사": nm, "목표 연도": t, "사업연도": y,
+                            "구분": "" if not h else "CFS" if "CFS" in h else "OFS"})
+            n += 1
+            print("   고름", code, nm, ys)
+            if n == PER_GROUP:
+                break
+        if n < PER_GROUP:
+            sys.exit(f"{name}: 후보 {POOL}곳 안에서 {PER_GROUP}곳을 못 채움")
+    with open(PICKS, "w", newline="", encoding="utf-8-sig") as w:
+        c = csv.DictWriter(w, list(out[0]))
+        c.writeheader()
+        c.writerows(out)
+
+
+# ---------- 받기와 계산 ----------
+
+def picks():
+    with open(PICKS, encoding="utf-8-sig") as r:
+        return list(csv.DictReader(r))
+
+
+def statements(p, f=None):
+    """(재무제표 줄, 연결/별도). 전에 받아 둔 것(dart_cache)이 있으면 그것을 쓴다."""
+    k, y = p["고유번호"], p["사업연도"]
+    for fs in ([p["구분"]] if p["구분"] else ["CFS", "OFS"]):
+        name = f"{k}_{y}_11011_{fs}"
+        old = os.path.join(OLD_CACHE, name + ".json.gz")
+        if os.path.exists(old):
+            with gzip.open(old, "rt", encoding="utf-8") as r:
+                rows = json.load(r).get("list")
+        elif f or os.path.exists(os.path.join(CACHE, name + ".json.gz")):
+            rows = saved(name, f, "fnlttSinglAcntAll.json", corp_code=k, bsns_year=y, reprt_code="11011", fs_div=fs).get("list")
+        else:
+            raise FileNotFoundError(name)
+        if rows:
+            return rows, fs
+    return [], ""
+
+
+def filing(p):
+    return first_filing(saved(f"list_{p['종목코드']}", None, "").get("list", []), p["사업연도"])
+
+
+def doc_path(p, row):
+    return os.path.join(CACHE, f"{p['종목코드']}_{p['사업연도']}_{row['rcept_no']}.xml")
+
+
+def fetch():
+    f = rc.Fetcher(rc.load_key(), get=counted_get)
+    for p in picks():
+        statements(p, f)
+        row = filing(p)
+        if row and not os.path.exists(doc_path(p, row)):
+            body = f.get("document.xml", rcept_no=row["rcept_no"])
+            if not body.startswith(b"PK"):
+                print("  원문이 zip이 아님:", p["회사"], p["사업연도"])
+                continue
+            with zipfile.ZipFile(io.BytesIO(body)) as zf, open(doc_path(p, row), "wb") as w:
+                w.write(zf.read(row["rcept_no"] + ".xml"))
+    print("DART 요청 누적", open(os.path.join(CACHE, "requests.txt")).read())
+
+
+def run():
+    out = []
+    for p in picks():
+        rows, fs = statements(p)
+        row = filing(p)
+        blocks = None
+        if row and os.path.exists(doc_path(p, row)):
+            with open(doc_path(p, row), "rb") as r:
+                blocks = rc.parse(rc.decode(r.read()))
+        api_no = rows[0]["rcept_no"] if rows else ""
+        s = score(rows, api_no, row and row["rcept_no"], blocks)
+        if s["상태"] != "찾음" and not rows and p["묶음"] == "나중에 상장폐지":
+            s["이유"] = GONE
+        out.append({**{k: p[k] for k in ("묶음", "종목코드", "회사", "목표 연도", "사업연도")}, "구분": {"CFS": "연결", "OFS": "별도"}.get(fs, ""),
+                    "상태": s["상태"], "이유": s.get("이유", ""), "방법": s.get("방법") or s.get("설명", ""),
+                    "총이익": s.get("총이익", ""), "자산총계": s.get("자산", ""),
+                    "점수": f"{s['총이익'] / s['자산']:.4f}" if s["상태"] == "찾음" else "",
+                    "API 접수번호": api_no, "처음 접수번호": row["rcept_no"] if row else ""})
+    with open(RESULT, "w", newline="", encoding="utf-8-sig") as w:
+        c = csv.DictWriter(w, list(out[0]))
+        c.writeheader()
+        c.writerows(out)
+    for r in out:
+        print(*(r[k] for k in ("묶음", "회사", "사업연도", "구분", "상태", "이유", "방법", "총이익", "자산총계", "점수")), sep=" | ")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--choose", action="store_true", help="시험할 30곳 뽑기")
+    ap.add_argument("--fetch", action="store_true", help="60칸 자료 받기")
+    ap.add_argument("--run", action="store_true", help="60칸 계산")
+    a = ap.parse_args()
+    try:
+        choose() if a.choose else fetch() if a.fetch else run() if a.run else ap.print_help()
+    except rc.FetchError as e:
+        sys.exit(str(e))
