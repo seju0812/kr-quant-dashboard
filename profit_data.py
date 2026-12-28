@@ -199,6 +199,72 @@ def first_filing(items, year):
     return x if re.match(r"사업보고서|\[첨부(?:추가|정정)\]", x["report_nm"].strip()) else None
 
 
+# ---------- 금융감독원 일괄 파일과 제외 규칙 (PROFIT_PLAN.md 5·14절) ----------
+
+BULK = os.path.join(CACHE, "bulk")
+FIN_FORMS = ("금융기타", "보험", "은행", "증권")      # 2023 사업연도부터 따로 나온 금융업 양식 파일
+SPAC = re.compile(r"스팩|SPAC|기업인수목적", re.I)
+REIT = re.compile(r"(?<![메블])리츠(?:코크렙)?(?:\(주\))?$|부동산투자|위탁관리|기업구조조정부동산|선박투자|인프라투융자|투자회사")
+FIN_NAME = re.compile(r"금융지주|금융그룹|은행|증권|생명보험|손해보험|화재해상보험|캐피탈")
+
+
+def current_range(head, balance):
+    """일괄 파일 머리글에서 당기 칸의 범위. 2015~2022 손익 파일은 당기가 '빈칸, 당기'로 나뉘고 2023년부터는 한 칸이다."""
+    start = head.index("항목명") + 1
+    if not balance and head[start] == "":
+        return start, head.index("당기") + 1
+    if head[start] != "당기":
+        raise ValueError("일괄 파일의 머리글이 다름")
+    return start, start + 1
+
+
+def read_bulk(year):
+    """(줄, 회사). 줄 {(종목코드, CFS/OFS): API 모양의 줄 목록}, 회사 {종목코드: {이름, 업종, 양식}}. 12월 결산만.
+    이름과 업종은 보고서를 낼 때의 값이다. 숫자는 정정된 것일 수 있다."""
+    rows, info = {}, {}
+    for kind in ("BS", "PL"):
+        paths = glob.glob(os.path.join(BULK, f"{year}_4Q_{kind}_*.zip"))
+        if len(paths) != 1:
+            raise FileNotFoundError(f"{year} {kind} 일괄 파일 {len(paths)}개")
+        with zipfile.ZipFile(paths[0]) as zf:
+            for item in zf.infolist():
+                name = item.filename if item.flag_bits & 0x800 else item.filename.encode("cp437").decode("cp949")
+                lines = zf.read(item).decode("cp949").splitlines()
+                a, b = current_range([x.strip() for x in lines[0].split("\t")], kind == "BS")
+                fs = "CFS" if "연결" in name else "OFS"
+                sj = "BS" if kind == "BS" else "CIS" if "포괄" in name else "IS"
+                form = next((w for w in FIN_FORMS if w in name), "")
+                for line in lines[1:]:
+                    c = line.split("\t")
+                    if c[7] != f"{year}-12-31":
+                        continue
+                    code = c[1].strip("[] ")
+                    value = next((x.strip() for x in c[a:b] if x.strip()), "")
+                    rows.setdefault((code, fs), []).append({"sj_div": sj, "account_nm": c[11].strip(), "thstrm_amount": value})
+                    old = info.get(code, {"양식": ""})
+                    info[code] = {"이름": c[2], "업종": c[4], "양식": form or old["양식"]}
+    return rows, info
+
+
+def excluded(code, name, industry="", form="", rows=()):
+    """그해 자료로만 판단한 제외 이유. 없으면 "".
+    name과 industry는 그해 보고서를 낼 때의 값, rows는 그해 재무상태표가 든 줄. 업종을 모르면(일괄 파일에 없는 회사) industry는 ""."""
+    if not code.endswith("0"):
+        return "우선주"
+    if code.startswith("9"):
+        return "외국 회사"
+    if SPAC.search(name):
+        return "스팩"
+    if REIT.search(name):
+        return "리츠·투자회사"
+    if form or industry[:2] in ("65", "66") or (industry[:2] == "64" and industry[:3] != "649"):
+        return "금융업"
+    if industry[:3] == "649" or not industry:       # 일반 지주회사는 남기고 금융지주는 뺀다
+        if FIN_NAME.search(name) or is_financial(rows):
+            return "금융업"
+    return ""
+
+
 # ---------- 회사 뽑기 (PROFIT_PLAN.md 7절) ----------
 
 SEED = 20270104                           # 첫 시험은 20261231

@@ -126,6 +126,34 @@ def test_financial_by_balance_sheet():
     assert not p.is_financial(base()) and p.is_financial([row("BS", "현금및예치금", 1), row("BS", "자산총계", 2)])
 
 
+def test_excluded_uses_that_year():
+    bank = [row("BS", "현금및예치금", 1), row("BS", "자산총계", 2)]
+    assert p.excluded("105560", "KB금융", "649", "금융기타", bank) == "금융업"      # 2023년부터의 일괄 파일
+    assert p.excluded("105560", "KB금융", "649", "", bank) == "금융업"
+    assert p.excluded("105560", "주식회사 KB금융지주", "", "", bank) == "금융업"      # 그 전: 일괄 파일에 없어 원문으로
+    assert p.excluded("086790", "하나금융지주", "649", "", base()) == "금융업"       # 유동자산 줄이 있어도
+    assert p.excluded("039490", "키움증권", "661", "", base()) == "금융업"
+    assert p.excluded("003550", "LG", "649", "", base()) == ""                    # 일반 지주회사
+    assert p.excluded("009150", "삼성전기", "262", "", bank) == ""                 # 업종을 알면 유동자산 줄은 보지 않음
+    assert p.excluded("900110", "이스트아시아홀딩스", "649", "", base()) == "외국 회사"
+    assert p.excluded("226340", "에이치엠씨아이비제3호기업인수목적주식회사", "", "", base()) == "스팩"
+    assert p.excluded("369370", "블리츠웨이", "591", "", base()) == ""              # 이름 속의 '리츠'
+    assert p.excluded("138040", "메리츠금융지주", "649", "", base()) == "금융업"
+    assert p.excluded("330590", "롯데리츠", "681", "", base()) == p.excluded("088260", "이리츠코크렙", "681") == "리츠·투자회사"
+    assert p.excluded("005935", "삼성전자우", "264", "", base()) == "우선주"
+
+
+def test_bulk_heads():
+    old = ["업종", "항목명", "", "당기", "", "", "전기", "전전기", ""]
+    new = ["업종", "항목명", "당기", "전기", "전전기", ""]
+    assert p.current_range(old, False) == (2, 4) and p.current_range(new, False) == (2, 3) and p.current_range(new, True) == (2, 3)
+    try:
+        p.current_range(["항목명", "전기", "당기"], True)
+        raise AssertionError("다른 머리글을 받아들임")
+    except ValueError:
+        pass
+
+
 def test_near_years():
     assert p.near_years(range(2015, 2026)) == [2016, 2023]
     assert p.near_years([2018, 2019, 2020]) == [2018, 2020] and p.near_years([2020, 2021, 2022, 2023]) == [2020, 2023]
