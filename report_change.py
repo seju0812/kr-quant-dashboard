@@ -47,9 +47,17 @@ OLD_COMPANIES = {
     "043650": ("00256715", "국순당", "코스닥·작은 회사", "주류"),
     "084180": ("00243979", "수성웹툰", "코스닥·작은 회사, 2026년 상장폐지", "당시 업종은 원문에서 확인"),
 }
+# 합격선 시험 (REPORT_CHANGE_PLAN.md 13·15절). 원문을 보기 전에 시장·크기·업종만으로 정함 (2026-12-28, 난수 20261228)
+NEW_COMPANIES = {
+    "000660": ("00164779", "SK하이닉스", "코스피·큰 회사", "반도체"),
+    "000300": ("00126089", "디에이치오토넥스", "코스피·작은 회사", "자동차 부품"),
+    "041510": ("00260930", "에스엠", "코스닥·큰 회사", "음악·공연"),
+    "010280": ("00138303", "아이티센엔텍", "코스닥·작은 회사", "정보기술 서비스"),
+    "068400": ("00201450", "SK렌터카", "코스피, 나중에 상장폐지", "자동차 임대"),
+}
 OLD_PAIRS = ((2016, 2017), (2020, 2021))
 MAX_OLD_REPORTS = 20
-ALL_COMPANIES = {**COMPANIES, **OLD_COMPANIES}
+ALL_COMPANIES = {**COMPANIES, **OLD_COMPANIES, **NEW_COMPANIES}
 UNKNOWN = "확인 불가"
 
 
@@ -135,11 +143,11 @@ def fetch_all():
     print(f"DART 요청 {f.count}번")
 
 
-def fetch_old():
+def fetch_old(companies=OLD_COMPANIES):
     """옛 보고서: 해마다 처음 낸 보고서 하나씩 (정정은 받지 않음), 모두 MAX_OLD_REPORTS개까지."""
     os.makedirs(CACHE, exist_ok=True)
     f, n = Fetcher(load_key()), 0
-    for code, (corp, name, _, _) in OLD_COMPANIES.items():
+    for code, (corp, name, _, _) in companies.items():
         fetch_list(f, code, corp, name, "20170101", "20221231")
         for year in (y for pair in OLD_PAIRS for y in pair):
             rows = filings(code, year)
@@ -166,8 +174,12 @@ TOKEN = re.compile(r"<(/?)([A-Za-z][\w-]*)([^>]*)>")
 CELL = {"TD", "TH", "TE", "TU"}
 
 
+BREAK = re.compile(r"&(?:amp;)?cr;")        # 옛 보고서의 줄바꿈 표시
+EDITOR = re.compile(r"<(COMMENT|LIBRARYLIST)\b[^>]*>.*?</\1>", re.S)   # '◆click◆ … 삽입' 같은 DART 편집기 안내문
+
+
 def clean(text):
-    return re.sub(r"\s+", " ", html.unescape(text).replace("\x1f", "").replace("\u3000", " ").replace("\xa0", " ")).strip()
+    return re.sub(r"\s+", " ", html.unescape(BREAK.sub(" ", text)).replace("\x1f", "").replace("\u3000", " ").replace("\xa0", " ")).strip()
 
 
 def parse(xml):
@@ -179,6 +191,7 @@ def parse(xml):
     row = codes = spans = None
     head = in_title = False
     pos = 0
+    xml = EDITOR.sub("", xml)
     for m in TOKEN.finditer(xml):
         if m.start() > pos:
             buf.append(xml[pos:m.start()])
@@ -228,13 +241,16 @@ def parse(xml):
             buf = []
         elif tag == "P" and not depth_cell:
             parts = [""]     # 한 문단에 앞 주석의 끝 문장과 '33. 특수관계자 거래'가 같이 들어 있는 경우 나눈다
-            for piece in "".join(buf).split("\x1f"):
-                if re.match(r"\s*\d{1,2}\. ?[^\d\s]", piece) and parts[-1].strip():
-                    parts.append("")
-                parts[-1] += piece
-            for t in map(clean, parts):
-                if t:
-                    blocks.append({"path": tuple(path), "text": t})
+            for i, line in enumerate(BREAK.split("".join(buf))):
+                for j, piece in enumerate(line.split("\x1f")):
+                    new_line = i and not j and re.match(r"\s*(\d{1,2}|[가-하])\s?[.)]\s?[^\d\s]", piece)
+                    if (new_line or re.match(r"\s*\d{1,2}\. ?[^\d\s]", piece)) and clean(parts[-1]):
+                        parts.append("")
+                    parts[-1] += ("&cr;" if i and not j else "") + piece
+            for t in parts:
+                if clean(t):
+                    first = next(x for x in map(clean, BREAK.split(t)) if x)
+                    blocks.append({"path": tuple(path), "text": clean(t), "line": first})
             buf = []
         elif depth_cell:
             buf.append(" ")
@@ -243,10 +259,23 @@ def parse(xml):
     return annotate(blocks)
 
 
+HEAD = re.compile(r"^(\d{1,2}|[가-하])\s?([.)])\s?([^\d\s].*)$")     # '3. 제목', '3 )제목', '31 . 제목', '가. 제목'
+ORDER = "가나다라마바사아자차카타파하"
+
+
+def heading(b):
+    """문단이 번호 붙은 제목으로 시작하면 (번호, 모양, 띄어쓰기를 없앤 제목). 아니면 None."""
+    if "text" not in b or not (m := HEAD.match(b["text"])):
+        return None
+    no = int(m.group(1)) if m.group(1).isdigit() else ORDER.find(m.group(1)) + 1
+    line = HEAD.match(b.get("line", ""))
+    title = re.sub(r"\s", "", (line or m).group(3))[:30]
+    return (no, ("수" if m.group(1).isdigit() else "가") + m.group(2), title) if no else None
 
 
 UNIT_WORDS = (("조원", 10**12), ("억원", 10**8), ("백만원", 10**6), ("천원", 1000), ("원", 1))
-CURRENCIES = "USD|CNY|BRL|EUR|JPY|HUF|CAD|GBP|VND|INR|PHP|MXN|THB|PLN|RMB|IQD|NGN|KWD|QAR"
+CURRENCIES = ("KRW|USD|CNY|BRL|EUR|JPY|HUF|CAD|GBP|VND|INR|PHP|MXN|THB|PLN|RMB|IQD|NGN|KWD|QAR|"
+              "NIS|ILS|AUD|SGD|HKD|CHF|RUB|TRY|MYR|IDR|TWD|SAR|AED|KZT|CZK|EGP")
 UNIT_RE = re.compile(r"\(?\s*(?:원화)?단위\s*[:;]?\s*([^)]*)\)?")
 
 
@@ -289,10 +318,15 @@ def annotate(blocks):
         expand(rows)
     unit = period = None
     path = None
+    used = None          # 이 단위를 쓴 본표 번호. 그 뒤에 문단이 나오면 단위는 끝난다
     for b in blocks:
         if b["path"] != path:
             path, unit, period = b["path"], None, None
         texts = b["cells"] if "table" in b else [b["text"]]
+        if "table" in b and len(tables[b["table"]]) > 1:
+            used = b["table"]
+        elif "table" not in b and used is not None:
+            unit = used = None
         for t in texts:
             if len(t) < 60 and (m := UNIT_RE.search(t)):
                 unit = m.group(1)
@@ -324,23 +358,32 @@ def money(text, unit=None):
     return None    # 단위를 모르면 금액으로 쓰지 않는다
 
 
-PROSE_MONEY = re.compile(rf"(?:({CURRENCIES})\s*([\d,]+(?:\.\d+)?)(\s*백만|\s*천)?)|(?:([\d,]+(?:\.\d+)?)\s*(조|억|백만|천)?\s*원)")
+NUM = r"\d[\d,]*(?:\.\d+)?"
+MULT = {"조": 10**12, "억": 10**8, "천만": 10**7, "백만": 10**6, "십만": 10**5, "만": 10**4, "천": 1000}
+WORDS = "조|억|천만|백만|십만|만|천"
+PROSE_MONEY = re.compile(
+    rf"(?P<cur>{CURRENCIES})\s*(?P<n1>{NUM})\s*(?P<u1>{WORDS}|million)?(?!\s*원)"
+    rf"|(?<![\d,.])(?P<n2>{NUM})\s*(?P<u2>{WORDS})?\s*(?P<usd>달러|불(?![가-힣]))"
+    rf"|(?<![\d,.])(?P<won>(?:{NUM}\s*(?:조|억|천만|백만|만)\s*)*(?:{NUM}\s*\(?\s*(?:{WORDS})?|))\s*원(?![고인])")
 
 
 def prose_money(sentence):
-    """글 속 금액. '전기말: 310억원'처럼 전기 금액은 뺀다."""
+    """글 속 금액. '1억 5,000만원', 'US$ 3백만', '2,224,037 천원'을 읽는다. '전기말: 310억원'처럼 전기 금액은 뺀다."""
     out = []
+    sentence = re.sub(r"\((?:전기|전기말)[^)]*\)", "", sentence)      # '(전기말 1건, 총 소송금액: 42백만원)'
+    sentence = re.sub(r"US\$|미화\s*\$?(?=\s*\d)|(?<![A-Za-z])\$(?=\s*\d)", "USD ", sentence)
+    num = lambda x: float(x.replace(",", ""))      # noqa: E731
     for m in PROSE_MONEY.finditer(sentence):
         if re.search(r"전기(말)?\s*[:;]?\s*(\d+건,?\s*)?$", sentence[:m.start()]):
             continue
-        if m.group(1):
-            mult = {"백만": 10**6, "천": 1000}.get((m.group(3) or "").strip(), 1)
-            out.append((m.group(1).replace("RMB", "CNY"), float(m.group(2).replace(",", "")) * mult))
-        else:
-            mult = {"조": 10**12, "억": 10**8, "백만": 10**6, "천": 1000}.get(m.group(5), 1)
-            digits = m.group(4).replace(",", "")
-            if digits:
-                out.append(("KRW", float(digits) * mult))
+        if m.group("cur"):
+            u = m.group("u1")
+            out.append((m.group("cur").replace("RMB", "CNY"), num(m.group("n1")) * (10**6 if u == "million" else MULT.get(u, 1))))
+        elif m.group("usd"):
+            if not re.search(r"(캐나다|호주|홍콩|싱가포르|대만)\s*$", sentence[:m.start()]):
+                out.append(("USD", num(m.group("n2")) * MULT.get(m.group("u2"), 1)))
+        elif parts := re.findall(rf"({NUM})\s*\(?\s*({WORDS})?", m.group("won")):
+            out.append(("KRW", sum(num(n) * MULT.get(u, 1) for n, u in parts)))
     return out
 
 
@@ -355,6 +398,45 @@ def section(blocks, *words):
     return [b for b in blocks if any(all(w in t for w in words) for t in b["path"])]
 
 
+def part(blocks, chapter, title, stop=None):
+    """옛 목차: chapter 장 안에서 번호 붙은 제목에 title이 들어간 부분. 같은 모양의 다음 번호가 나오면 끝난다."""
+    out, on = [], None
+    for b in blocks:
+        if not b["path"] or not re.search(chapter, b["path"][0]):
+            on = None
+            continue
+        h = heading(b)
+        if on and h and h[1] == on[1] and on[0] < h[0] <= on[0] + 2:
+            on = None
+        if not on and h and re.search(title, h[2]):
+            on = h
+        if on and stop and "text" in b and (m := re.search(stop, b["text"])):      # 다음 제목이 줄바꿈 없이 같은 문단에 붙어 있음
+            if b["text"][:m.start()].strip():
+                out.append({**b, "text": b["text"][:m.start()].strip()})
+            on = None
+            continue
+        if on and not b.get("title"):
+            out.append(b)
+    return out
+
+
+def loose_legal(blocks):
+    """번호가 없는 '중요한 소송사건' 제목부터 제재·공모자금 같은 다음 제목 전까지 (옛 목차에서 번호 붙은 제목을 못 찾았을 때)."""
+    out, on = [], False
+    for b in blocks:
+        if not b["path"] or "그 밖에 투자자" not in b["path"][0]:
+            on = False
+            continue
+        line = re.sub(r"\s", "", b.get("line", ""))
+        if len(line) <= 40 and re.search(r"소송사건|우발채무|우발부채", line):
+            on = True
+        elif len(line) <= 40 and re.search(r"제재|작성기준일이후|자금의사용|중소기업|합병등", line):
+            on = False
+        if on and not b.get("title"):
+            out.append(b)
+    return out
+
+
 def notes(blocks):
     """(주석 블록, 연결인가). 연결 주석이 있으면 연결, 없거나 '해당사항 없음'이면 별도.
     XBRL식 보고서는 주석 하나하나가 '3. 연결재무제표 주석'과 같은 단계의 제목이라, 제목 순서로 구간을 자른다."""
@@ -366,50 +448,67 @@ def notes(blocks):
                 now = con
             elif re.match(r"^\d+\. 재무제표 주석", t):
                 now = sep
-            elif re.match(r"^\d+\. (재무제표|배당에 관한)", t) or re.match(r"^[IVX]+\. ", t):
+            elif re.match(r"^\d+\. (재무제표|배당에 관한|기타 재무에 관한)", t) or re.match(r"^[IVX]+\. ", t):
                 now = None
         if now is not None:
             now.append(b)
     return (con, True) if len(con) > 20 else (sep, False)
 
 
+def note_heads(body):
+    """문단 제목 'N. 제목'으로 된 주석의 [(블록 위치, 번호, 제목)]. 본문 속 '1. … 2. …' 목록과 섞여 있으므로,
+    번호가 차례로(가끔 하나둘 건너뛰며) 이어지는 가장 긴 줄기를 고른다."""
+    cand = [(i, h[0], h[2]) for i, b in enumerate(body) if not b.get("title") and (h := heading(b)) and h[1] == "수."]
+    best = []          # (점수, 앞 후보)
+    for k, (_, n, _) in enumerate(cand):
+        top = (1.0 - 0.3 * (n - 1), None)
+        for j in range(k):
+            gap = n - cand[j][1]
+            if 1 <= gap <= 3 and best[j][0] + 1 - 0.3 * (gap - 1) > top[0]:
+                top = (best[j][0] + 1 - 0.3 * (gap - 1), j)
+        best.append(top)
+    if not best:
+        return []
+    k, out = max(range(len(best)), key=lambda i: best[i][0]), []
+    while k is not None:
+        out.append(cand[k])
+        k = best[k][1]
+    return out[::-1]
+
+
 def note(blocks, words):
     """주석에서 제목에 words 중 하나가 들어간 주석. 제목이 목차에 있는 형식과, 본문 문단 '32. 우발상황…'인 형식 둘 다 찾는다.
     못 찾으면 None."""
     body, _ = notes(blocks)
-    found = [b for b in body if any(any(w in t for w in words) and NOTE_HEAD.match(t) and "재무제표 주석" not in t
+    found = [b for b in body if any(any(w in t.replace(" ", "") for w in words) and NOTE_HEAD.match(t) and "재무제표 주석" not in t
                                     for t in b["path"])]
     if found:
         return found
-    out, on, cur = [], False, 0
-    for b in body:
-        t = b.get("text", "")
-        m = re.match(r"^(\d{1,2})\.\s*([^\d\s].*)$", t)
-        if m and cur <= int(m.group(1)) <= cur + 3:   # 주석 번호는 차례로 커진다 (본문 속 '1. …' 목록과 구분)
-            new = int(m.group(1))
-            if new > cur:
-                cur = new
-                on = any(w in m.group(2)[:30] for w in words)
-        if on:
-            out.append(b)
+    out, heads = [], note_heads(body)
+    if len(heads) < 5:       # 줄기가 이보다 짧으면 주석 제목을 알아본 것이 아니다
+        return None
+    for (i, _, title), end in zip(heads, [h[0] for h in heads[1:]] + [len(body)]):
+        if any(w in title for w in words):
+            out += body[i:end]
     return out or None
 
 
 def item_blocks(blocks):
-    """항목별 (본문 블록 목록 또는 None, 찾은 곳 이름들)."""
+    """항목별 (본문 블록 목록 또는 None, 찾은 곳 이름들). 새 목차(2022년 접수분부터)를 먼저, 없으면 옛 목차에서 찾는다."""
     out = {}
-    legal = section(blocks, "우발부채 등에 관한 사항")
-    legal_note = note(blocks, ("우발",))
+    legal = section(blocks, "우발부채 등에 관한 사항") or part(blocks, "그 밖에 투자자", "소송|우발", r"\d{1,2}\s?[.)]\s?제재\s?(?:현황|등)") or loose_legal(blocks)
+    legal_note = note(blocks, ("우발", "소송", "계류")) or note(blocks, ("약정",))
     out["소송·우발부채"] = {"본문": legal or None, "주석": legal_note}
-    out["위험 관리"] = {"본문": section(blocks, "위험관리 및 파생거래") or None, "주석": note(blocks, ("재무위험관리", "금융위험관리"))}
-    out["임원 변경"] = {"본문": section(blocks, "임원 및 직원 등의 현황") or None}
+    out["위험 관리"] = {"본문": section(blocks, "위험관리 및 파생거래") or part(blocks, "사업의 내용", "위험관리|시장위험") or None,
+                    "주석": note(blocks, ("재무위험관리", "금융위험관리")) or note(blocks, ("위험관리",))}
+    out["임원 변경"] = {"본문": section(blocks, "임원 및 직원", "현황") or None}
     out["경영진단"] = {"본문": section(blocks, "이사의 경영진단") or None}
     return out
 
 
 # ---------- 글 비교 ----------
 
-SPLIT = re.compile(r"(?<=[다음함임됨])\.\s*|(?=\(\d{1,2}\)\s?[^\d])|(?=[①-⑳])|(?<=\s)(?=[가-하]\.\s)|(?<=\s)(?=\d{1,2}\.\s?[^\d\s])")
+SPLIT = re.compile(r"(?<=[다음함임됨])\s?\.\s*|(?=\(\*\d{1,2}\)\s?[^\d])|(?=\(\d{1,2}\)\s?[^\d])|(?=[①-⑳])|(?<=\s)(?=[가-하]\.\s)|(?<=\s)(?=\d{1,2}\.\s?[^\d\s])")
 NEW_SIM = 0.5     # 작년 모든 문장과 이보다 덜 닮으면 새 글
 MIN_LEN = 15
 
@@ -473,7 +572,7 @@ def similarity(a, b):
 
 # ---------- 소송 ----------
 
-LEGAL = re.compile(r"소송|피소|제소|계류|중재")
+LEGAL = re.compile(r"소송|피소|제소|계류(?!장|시설)|중재")
 CORP = re.compile(r"\(주\)|㈜|주식회사|\(유\)|\s")
 
 
@@ -483,48 +582,167 @@ def norm(s):
 
 def side(plaintiff, defendant, company):
     """회사가 피고인가 원고인가. 이름이 안 보이면(예: '코리아신탁 외2') 확인 불가."""
-    names = [norm(x).upper() for c in ([company] if isinstance(company, str) else company) for x in ALIASES.get(c, (c,)) if norm(x)]
-    if any(x in norm(defendant).upper() for x in names):
-        return "피고"
-    return "원고" if any(x in norm(plaintiff).upper() for x in names) else UNKNOWN
+    names = [company] if isinstance(company, str) else company
+    for text, who in ((defendant, "피고"), (plaintiff, "원고")):
+        if any(named(x, text) for x in names) or SELF.search(text):
+            return who
+    return UNKNOWN
+
+
+def named(name, text):
+    """text에 이 회사가 나오나. '한국공항'이 '한국공항공사'에 걸리지 않게 이름 앞뒤가 끊기는지 본다."""
+    if name in ALIASES:
+        return any(x in norm(text).upper() for x in ALIASES[name])
+    key = norm(name).upper()
+    if len(key) < 2:
+        return False
+    pat = r"(?<![가-힣A-Z0-9])" + r"\s*".join(map(re.escape, key)) + r"(?=$|[^가-힣A-Z0-9]|(?:외|등|및|과|와|은|는|이|가|을|를|의|에|로)(?![가-힣]{2}))"
+    return bool(re.search(pat, re.sub(r"\(주\)|㈜|주식회사|\(유\)", " ", text).upper()))
+
+
+SELF = re.compile(r"당사(?!자)|당회사|본사|지배기업|지배회사|연결실체|연결회사|연결기업|종속기업|종속회사")
+PARTY = re.compile(r"(피고인|피고|원고|피신청인|신청인|채무자|채권자|피청구인|청구인)\s*(?:\([^)]*\))?\s*[:：]")
+
+
+def parties(text):
+    """'원고 : 가 피고(반소원고) : 나' → (원고 쪽 글, 피고 쪽 글)."""
+    out = {"원고": [], "피고": []}
+    marks = list(PARTY.finditer(text))
+    for m, end in zip(marks, [x.start() for x in marks[1:]] + [len(text)]):
+        out["피고" if m.group(1).startswith("피") or m.group(1) == "채무자" else "원고"].append(text[m.end():end].strip(" ,-/"))
+    return " ".join(out["원고"]), " ".join(out["피고"])
+
+
+def affiliates(blocks):
+    """종속회사 이름들 ('상호 | 설립일 | 주소 | 주요사업' 표). 종속회사가 피고인 소송도 연결 회사의 부담이다."""
+    out, table, col = set(), None, None
+    for b in blocks:
+        if "table" not in b:
+            continue
+        g = [c.replace(" ", "") for c in b["grid"]]
+        if "상호" in g and any(c.startswith(("설립일", "주요사업")) for c in g):
+            table, col = b["table"], g.index("상호")
+        elif b["table"] == table and col < len(g) and len(norm(g[col])) >= 3 and not b["head"]:
+            out.add(g[col])
+    return tuple(sorted(out))
+
+
+CLOSED = re.compile(r"(?:소송|절차|사건|재판)[^.]{0,12}(?:종결|종료)|판결\s?확정|확정\s?판결")
+VERTICAL = {"제기일": re.compile(r"소?제기일"), "당사자": re.compile(r"당사자"), "원고": re.compile(r"^원고"), "피고": re.compile(r"^피고"),
+            "내용": re.compile(r"소송의?내용|사건내용|청구내용"), "금액": re.compile(r"소송가액|소송금액|청구금액|^소가|소송물가액"),
+            "진행": re.compile(r"진행|향후소송일정|대응방안")}
+
+
+def vertical_cases(rows, company):
+    """세로 표: '소제기일 | …', '소송 당사자 | 원고 : 가 피고 : 나', '소송가액 | …' (DART 표준 서식). 아니면 None."""
+    marks = []
+    for b in rows:
+        g = b["grid"]
+        label = re.sub(r"\s", "", g[0]) if g else ""
+        marks.append(next((k for k, p in VERTICAL.items() if len(label) <= 25 and p.search(label)), None))
+    if not ("당사자" in marks or ("원고" in marks and "피고" in marks)) or len(set(marks) - {None}) < 3:
+        return None
+    out = []
+    for col in range(1, max(len(b["grid"]) for b in rows)):
+        now = {}
+        groups = [now]
+        for b, k in zip(rows, marks):
+            if k is None or col >= len(b["grid"]):
+                continue
+            text = b["grid"][col].strip(" -")
+            if col > 1 and text == b["grid"][col - 1].strip(" -"):
+                continue                       # 가로로 합친 칸
+            if k in now and k != "진행":        # 같은 표에 다음 사건
+                now = {}
+                groups.append(now)
+            now[k] = (now.get(k, "") + " " + text).strip()
+            now["단위"] = b["unit"]
+        for x in groups:
+            plain, defend = parties(x.get("당사자", ""))
+            plain, defend = plain or x.get("원고", ""), defend or x.get("피고", "")
+            if not (plain or defend or x.get("당사자")):
+                continue
+            who = side(plain, defend, company)
+            for amt, flip, unread in case_amounts(x.get("금액", ""), x.get("단위")):
+                out.append({"형식": "표", "원고": plain, "피고": defend, "내용": x.get("내용", ""), "제기일": x.get("제기일", ""),
+                            "입장": {"피고": "원고", "원고": "피고"}.get(who, who) if flip else who, "금액": amt,
+                            "못 읽은 금액": unread, "끝남": bool(CLOSED.search(x.get("진행", "")))})
+    return out
+
+
+def case_amounts(text, unit):
+    """소송가액 칸 → [(금액, 반소인가, 못 읽었나)]. '(약 USD …)' 같은 환산값은 뺀다. 반소는 원고와 피고가 뒤바뀐 청구다."""
+    t = re.sub(r"\((?:약|한화|원화|환산|≒)[^)]*\)", "", text)
+    v = money(t.strip(" -총약"), unit) if t.strip(" -") else None
+    if v:
+        return [(v, False, False)]
+    out = []
+    for piece in re.split(r"(?=반소\s*[:：])|(?<=\d)\s+-\s", t):
+        flip = piece.strip(" -").startswith("반소")
+        out += [(a, flip, False) for a in prose_money(piece)]
+    return out or [(None, False, bool(re.search(r"\d", re.sub(r"제?\s?\d+\s?(?:소송|심|차|건)", "", t))))]
 
 
 def cases(blocks, company):
-    """사건 목록. 세 형식을 읽는다: (가) 원고·피고·소송가액 표, (나) XBRL '제소(원고)/피소(피고)' 표, (다) 글 속 금액."""
+    """사건 목록. 네 형식을 읽는다: (가) 원고·피고·소송가액 가로 표, (나) XBRL '제소(원고)/피소(피고)' 표, (다) 글, (라) 세로 표."""
     out, header = [], None
     table = None
     counts = {}
+    rows = {}
     for b in blocks or []:
+        if "table" in b:
+            rows.setdefault(b["table"], []).append(b)
+    tall = {}
+    lead = (UNKNOWN, -9)          # 표 바로 앞 글이 말하는 입장 ('당사가 피고로 계류중인 소송은 다음과 같습니다')
+    blocks = blocks or []
+    for i, b in enumerate(blocks):
         if b.get("period") == "전기":
             continue
         if "table" in b:
+            if b["table"] not in tall:
+                tall[b["table"]] = vertical_cases(rows[b["table"]], company)
+                out += tall[b["table"]] or []
+            if tall[b["table"]] is not None:
+                continue
             g = b["grid"]
             joined = "|".join(g)
             if b["table"] != table:
-                table, header = b["table"], None
-            if "원고" in g and "피고" in g:       # (가) 제목 줄
-                col = {"원고": g.index("원고"), "피고": g.index("피고")}
-                for i, c in enumerate(g):
-                    k = c.replace(" ", "")
-                    if "가액" in k or "금액" in k:
-                        col.setdefault("금액", i)
-                    elif "내용" in k:
-                        col.setdefault("내용", i)
-                    elif "제기일" in k:
-                        col.setdefault("제기일", i)
-                header = ("표", col)
-                continue
+                table, header, start = b["table"], None, i
             if "제소(원고)" in joined or "피소(피고)" in joined:   # (나) 제목 줄
                 header = ("xbrl", {i: ("원고" if "원고" in c else "피고") for i, c in enumerate(g) if "(원고)" in c or "(피고)" in c})
                 continue
+            if any("건수" in c for c in g) and any(re.search("가액|금액", c) for c in g):       # '구분 | 건수 | 소송금액' 합계 표
+                header = ("건수", next(i for i, c in enumerate(g) if re.search("가액|금액", c)), next(i for i, c in enumerate(g) if "건수" in c))
+                continue
+            if header and header[0] == "건수":
+                who = re.search(r"원고|제소|피고|피소", g[0])
+                if who and max(header[1:]) < len(g) and re.search(r"[1-9]", g[header[2]]):
+                    v = money(g[header[1]], b["unit"]) or next(iter(prose_money(g[header[1]])), None)
+                    who = "피고" if who.group(0)[0] == "피" else "원고"
+                    out.append({"형식": "합계", "원고": "", "피고": "", "내용": f"{who} {g[header[2]]}건", "제기일": "", "입장": who,
+                                "금액": v if v and v[1] else None, "못 읽은 금액": v is None and bool(re.search(r"\d", g[header[1]]))})
+                continue
+            if col := case_columns(g):       # (가) 제목 줄
+                header = ("표", col)
+                continue
             if header and header[0] == "표":
                 c = header[1]
-                if max(c.values()) < len(g) and g[c["원고"]] and g[c["원고"]] not in ("합계", "-"):
-                    out.append({"형식": "표", "원고": g[c["원고"]], "피고": g[c["피고"]],
-                                "내용": g[c["내용"]] if "내용" in c else "",
-                                "제기일": g[c["제기일"]] if "제기일" in c else "",
-                                "입장": side(g[c["원고"]], g[c["피고"]], company),
-                                "금액": money(g[c["금액"]], b["unit"]) if "금액" in c else None})
+                get = lambda k: g[c[k]] if k in c and c[k] < len(g) else ""      # noqa: E731
+                plain, defend = parties(get("당사자"))
+                plain, defend = plain or get("원고"), defend or get("피고")
+                who = side(plain, defend, company)
+                if who == UNKNOWN and lead[1] >= start - 3:
+                    who = lead[0]
+                elif who == UNKNOWN and bool(plain) != bool(defend) and ("원고" in c) != ("피고" in c):      # 상대방 칸만 있는 표
+                    who = "피고" if plain else "원고"
+                if max(c.values()) < len(g) and (plain or defend or get("내용")) and not any(
+                        re.fullmatch(r"합\s*계|소\s*계|계|-", x) for x in (g[0], plain or defend or get("내용"))) and "해당사항" not in joined.replace(" ", ""):
+                    v = money(get("금액"), b["unit"]) or next(iter(prose_money(get("금액"))), None)
+                    v = v if v and v[1] else None              # '-'는 0원이 아니라 안 적힘
+                    out.append({"형식": "표", "원고": plain, "피고": defend, "내용": get("내용"), "제기일": get("제기일"),
+                                "입장": who, "금액": v,
+                                "못 읽은 금액": v is None and bool(re.search(r"\d", get("금액"))),
+                                "끝남": bool(CLOSED.search(get("진행")))})
             elif header:
                 label = g[0]
                 cur = re.search(rf"\[({CURRENCIES})", label)
@@ -538,29 +756,96 @@ def cases(blocks, company):
                         if amt and amt[1]:
                             out.append({"형식": "xbrl", "원고": "", "피고": "", "내용": "", "제기일": "", "입장": who, "금액": amt})
             if not header or header[0] == "xbrl":
-                out += prose_cases([c for c in b["cells"] if len(c) >= 40], counts)
+                out += prose_cases([c for c in b["cells"] if len(c) >= 40], counts, company)
         elif not b.get("title"):
-            out += prose_cases([b["text"]], counts)
+            says = {prose_side(t, company) for t in SPLIT.split(b["text"]) if t and LEGAL.search(t)} & {"피고", "원고"}
+            if len(says) == 1 and not ("원고로" in b["text"] and "피고로" in b["text"]):      # 원고·피고를 함께 말하면 표의 입장을 모른다
+                lead = (says.pop(), i)
+            after = blocks[i + 1] if i + 1 < len(blocks) else {}
+            got = prose_cases([b["text"]], counts, company)
+            if after.get("table") and vertical_cases(rows[after["table"]], company):      # 표 바로 앞의 '② … 청구소송'은 그 표의 제목
+                got = [c for c in got if c["금액"] or c["입장"] != UNKNOWN]
+            out += got
     return out, counts
+
+
+def case_columns(g):
+    """가로 표의 제목 줄이면 {원고, 피고, 금액, 내용, 제기일, 진행: 칸 번호}. '피고'만 있는 표도 금액이나 사건 칸이 있으면 읽는다."""
+    k = [re.sub(r"\s", "", c) for c in g]
+    col = {}
+    for i, c in enumerate(k):
+        if len(c) > 15:
+            continue
+        for name, pat in (("원고", r"^원고|\(원고\)$"), ("피고", r"^피고|\(피고\)$"), ("당사자", r"당사자"), ("금액", r"가액|금액|^소가"), ("내용", r"내용|사건명|^사건$"), ("제기일", r"제기일"),
+                          ("진행", r"진행|상황|비고")):
+            if name not in col and re.search(pat, c):
+                col[name] = i
+                break
+    if "원고" in col and "피고" in col or "당사자" in col and ("금액" in col or "내용" in col):
+        return col
+    if "금액" not in col or "내용" not in col:
+        return None
+    return col if "원고" in col or "피고" in col or any(re.search(r"법원|사건번호", c) for c in k) else None
 
 
 BOILER = re.compile(r"현재 \d심|현재로서는|(?:연결회사|회사|당사|지배기업)는|소송대리인|(?:소송|중재)의 (?:최종 )?결과")
 
 
+NONE = re.compile(r"해당\s?사항|(?:사건|소송|중재)(?:은|는|이|등은|\s?등은)?\s?없")
+
+
 def case_key(s):
     """소송 설명에서 '결과를 예측할 수 없다' 같은 상투 문구 앞까지. 사건을 알아보는 부분."""
-    return BOILER.split(s, maxsplit=1)[0]
+    key = BOILER.split(s, maxsplit=1)[0]
+    return key if len(mask(key)) >= 10 else s
 
 
-def prose_cases(texts, counts=None):
+LISTED = re.compile(r"(?<=\s)(?=\d{1,2}\)\s?[가-힣])")       # '… 해당사항 없음" 5) 그 밖의 우발부채 등 …'
+OTHER_DEFENDANT = re.compile(r"([^\s,]+)(?:을|를) (?:피고로|상대로)")
+
+
+def prose_side(s, company=()):
+    """글 한 문장에서 회사의 입장. 회사가 아닌 곳을 피고로 한 남의 소송이면 '제3자', 모르면 확인 불가."""
+    if re.search(r"피소|(?<![을를] )피고로|피고인 (?:사건|소송)", s):
+        return "피고"
+    names = [company] if isinstance(company, str) else company
+    m = OTHER_DEFENDANT.search(s)
+    if m and "원고로" not in s:
+        ours = SELF.search(m.group(1)) or m.group(1).endswith("회사") or any(named(n, m.group(1)) for n in names)
+        if ours:
+            return "피고"
+        if "피고로" in m.group(0):
+            return "제3자"
+        return "원고" if re.match(r"\W*(?:\(\d+\)|[가-하]\.)?\s*(?:당기말 현재 )?(?:당사|회사|연결\S+|지배\S+)(?:는|은|가)", s) else UNKNOWN
+    return "원고" if re.search(r"원고로|원고인 (?:사건|소송)|제소하", s) else UNKNOWN
+
+
+def two_sides(s):
+    """'원고로 2건(100백만원), 피고로 3건(200백만원)' → [(원고, 금액), (피고, 금액)]. 어느 쪽 금액인지 분명할 때만."""
+    marks = list(re.finditer(r"(원고|피고)(?:으)?로|(제소|피소)", s))
+    order = ["피고" if m.group(1) == "피고" or m.group(2) == "피소" else "원고" for m in marks]
+    if len(set(order)) != 2:
+        return []
+    ends = [m.start() for m in marks[1:]] + [len(s)]
+    each = [prose_money(s[m.start():e]) for m, e in zip(marks, ends)]
+    if "각각" in s and len(order) == 2 and len(prose_money(s)) == 2:
+        return list(zip(order, prose_money(s)))
+    if len(order) == 2 and all(len(x) == 1 for x in each):
+        return [(w, x[0]) for w, x in zip(order, each)]
+    return []
+
+
+def prose_cases(texts, counts=None, company=()):
     """글 속 사건 (금액이 없으면 금액 None). 정책 설명·'해당사항 없음'은 뺀다."""
     out = []
     listed = None          # '피소되어 … 소송사건은 3건입니다' 뒤의 ①②③은 같은 입장
-    for s in (x for t in texts for x in SPLIT.split(t) if x):
+    for s in (y for t in texts for x in SPLIT.split(t) if x for y in LISTED.split(x)):
         numbered = listed and re.match(r"[①-⑳]", s)
-        if not LEGAL.search(s) or re.search(r"해당\s?사항|(사건은|소송은|중재는|사건이|소송이) 없|소송충당부채 등을 인식", s):
+        if not LEGAL.search(s) or NONE.search(s) or "소송충당부채 등을 인식" in s:
             continue
-        if len(mask(case_key(s))) < 10:
+        if re.search(r"(?:다음|아래|하기)[와의]?\s?(?:표)?[와과]?\s?같", s) and not prose_money(s):
+            continue                   # '소송사건은 다음과 같습니다' 는 뒤에 나올 표의 머리말
+        if len(mask(BOILER.split(s, maxsplit=1)[0])) < 10 and not re.search(r"소송\s?가액|소송\s?금액|피소|피고로", s):
             continue
         if not (numbered or re.search(r"계류|진행|피소|제기|청구", s)) or re.search(r"가액이.*이상인", s):
             continue
@@ -577,12 +862,21 @@ def prose_cases(texts, counts=None):
                 out.append({"형식": "합계", "원고": "", "피고": "", "내용": f"{who} {n}건", "제기일": "",
                             "입장": "피고" if who in ("피고", "피신청인") else "원고", "금액": amt[0] if amt else None})
             continue
-        who = "피고" if re.search(r"피소|피고로서|피고로 ", s) else "원고" if "원고" in s else UNKNOWN
+        who = prose_side(s, company)
         if numbered and who == UNKNOWN:
             who = listed
+        both = two_sides(s)
+        if both:
+            out += [{"형식": "글", "원고": "", "피고": "", "내용": f"{w}: {s}", "제기일": "", "입장": w, "금액": a, "끝남": False} for w, a in both]
+            continue
         amts = prose_money(s) or [None]
+        settled = bool(re.search(r"합의(?:하였|했|에 따라)|종결(?:되|하기로|하였)|취하(?:되|하였)", s))
+        if not re.search(r"소송\s?가액|소송\s?금액|청구\s?금액|청구액|소가", s) and (settled or re.search(r"충당부채|계상|지급 완료", s)):
+            amts = [None]              # 합의금이나 충당부채로 잡은 금액
+        if who == UNKNOWN and amts == [None] and out and out[-1]["형식"] == "글":
+            continue                   # 앞 소송의 경과를 이어서 설명하는 문장
         for a in amts:
-            out.append({"형식": "글", "원고": "", "피고": "", "내용": s, "제기일": "", "입장": who, "금액": a})
+            out.append({"형식": "글", "원고": "", "피고": "", "내용": s, "제기일": "", "입장": who, "금액": a, "끝남": settled})
     return out
 
 
@@ -600,12 +894,20 @@ def same_case(a, b):
         x, y = ({norm(c[k])[i:i + 2] for k in keys for i in range(len(norm(c[k])) - 1)} for c in (a, b))
         return len(x & y) / max(1, len(x | y))
     if a["제기일"] and b["제기일"]:
-        if a["제기일"] != b["제기일"]:
-            return False
+        x, y = (re.findall(r"\d+", c["제기일"])[:3] for c in (a, b))
+        if [int(i) for i in x[:len(y)]] != [int(i) for i in y[:len(x)]]:        # '2014.12.01' = '2014. 12. 1.' = '2014.12'
+            # 상고하면서 날짜를 바꿔 적기도 한다. 내용 설명이 길고 비슷할 때만 같은 소송으로 본다
+            return min(len(mask(c["내용"])) for c in (a, b)) >= 15 and alike(["내용"]) >= 0.6 and alike(["원고", "피고"]) >= NEW_SIM
         other = {"피고": ["원고"], "원고": ["피고"]}.get(a["입장"] if a["입장"] == b["입장"] else "", ["원고", "피고"])
         near = a["금액"] and b["금액"] and a["금액"][0] == b["금액"][0] and \
             0.7 <= a["금액"][1] / max(1, b["금액"][1]) <= 1.4
+        if not any(norm(c[k]) for c in (a, b) for k in other):      # 상대방 이름이 두 해 모두 없음
+            return alike(["피고", "원고", "내용"]) >= NEW_SIM
         return alike(other) >= 0.3 or bool(near)     # 제기일이 같으면 상대방 이름이나 금액이 비슷한지만 확인 (KIPIC = Kuwait Integrated …)
+    if bool(a["원고"]) != bool(b["원고"]) or bool(a["피고"]) != bool(b["피고"]):     # 한 해의 표에만 원고(피고) 칸이 있음
+        keys = [k for k in ("원고", "피고", "내용") if a[k] and b[k]]
+        x, y = ({norm(c[k])[i:i + 2] for k in keys for i in range(len(norm(c[k])) - 1)} for c in (a, b))
+        return "내용" in keys and len(x & y) / max(1, min(len(x), len(y))) >= 0.7
     return alike(["원고", "피고"]) >= NEW_SIM
 
 
@@ -635,6 +937,44 @@ def link(body, note_cases, counts):
             c["비교"] = "기존, 금액 처음 나옴" if same[0]["비교"].startswith("기존") else same[0]["비교"]
 
 
+def live(c):
+    """남아 있는 회사 소송인가. 끝난 소송과 남의 소송은 금액에 넣지 않는다."""
+    return not c.get("끝남") and c["입장"] != "제3자"
+
+
+def exposure_text(res, new_only=False):
+    """소송 금액 한 줄. 못 읽음(확인 불가), 소송 없음, 금액이 안 적힘을 서로 다른 말로 적는다. 빈 결과를 '없음'으로 바꾸지 않는다."""
+    fx, eq = res["환율"], res["자본총계"]
+    read = {k: x for k, x in res["소송"].items() if x is not None}
+    missed = [k for k, x in res["소송"].items() if x is None]
+    if not read:
+        return f"{UNKNOWN} (소송 부분을 못 읽음)"
+    tail = f" (※ {missed[0]}은 못 읽음)" if missed else ""
+    found = [c for x in read.values() for c in x["사건"]]
+    rows = [c for c in found if live(c)]
+    if new_only:
+        if rows and all(c["비교"] == UNKNOWN for c in rows):
+            return f"{UNKNOWN} (작년 소송 부분을 못 읽어 새 소송인지 모름)"
+        rows = [c for c in rows if c["비교"] == "새로 나옴"]
+    blind = sum(bool(c.get("못 읽은 금액")) for c in rows)
+    e = {k: v for k, v in exposure(res, new_only).items() if v}
+    if e:
+        return ", ".join(f"{who} {won((cur, v), fx)} 자본의 {pct((cur, v), eq, fx)}" for (who, cur), v in sorted(e.items())) + (
+            f" (※ 금액을 읽지 못한 소송 {blind}건은 빠짐)" if blind else "") + tail
+    if blind:
+        return f"{UNKNOWN} (금액 칸에 글자가 있으나 읽지 못함)"
+    if rows:
+        return "금액이 적혀 있지 않음" + tail
+    if found:
+        return ("새 소송 없음" if new_only else "남은 소송 없음 (적힌 소송은 모두 끝났거나 남의 소송)") + tail
+    words = [x["말"] for x in read.values()]
+    if res.get("다른 소송 글") or any(UNKNOWN in w for w in words):
+        return f"{UNKNOWN} (소송 글이 있으나 사건으로 읽지 못함)"
+    if any("없음" in w for w in words):
+        return "소송 없음 (회사가 없다고 적음)" + tail
+    return f"{UNKNOWN} ({missed[0]}을 못 읽음)" if missed else "소송을 언급하지 않음"
+
+
 def exposure(res, new_only=False):
     """남아 있는 소송의 크기 {(부담/원고/확인 불가, 통화): 금액}. 바뀐 것만이 아니라 기존 소송도 센다.
     '부담' = 피고 + 세금 부과를 다투는 원고 소송 (burden).
@@ -644,10 +984,12 @@ def exposure(res, new_only=False):
         rows = x["사건"] if x else []
         moved = []
         if new_only:
-            rows = [c for c in rows if c["비교"] == "새로 나옴" and c["형식"] != "합계"]
+            rows = [c for c in rows if c["비교"] == "새로 나옴" and c["형식"] != "합계" and live(c)]
         elif any(c["형식"] == "합계" for c in rows):      # 원고 합계 안의 세금 소송은 부담으로 옮긴다
             moved = [c for c in rows if c["형식"] == "표" and c["입장"] == "원고" and burden(c) and c["금액"]]
             rows = [c for c in rows if c["형식"] == "합계"]
+        else:
+            rows = [c for c in rows if live(c)]
         part = {}
         for c in rows:
             if c["금액"]:
@@ -664,17 +1006,55 @@ def exposure(res, new_only=False):
 
 # ---------- 자본총계, 실제 부채, 특수관계자 기타채무, 임원 ----------
 
+def signed(text, unit):
+    """재무제표 칸의 금액(원). 괄호와 △는 음수."""
+    t = text.strip()
+    neg = bool(re.match(r"^(?:[△▲-]|\()", t))
+    v = money(t.strip("△▲-() "), unit)
+    return None if v is None else -v[1] if neg else v[1]
+
+
+def row_name(b):
+    """재무제표 줄 이름: 'Ⅲ. 자 본 총 계' → '자본총계'."""
+    return re.sub(r"^[\dIVXⅠ-Ⅻ]+[.)]|\s", "", b["grid"][0].strip()) if b["grid"] else ""
+
+
 def equity(blocks):
-    """(원, 연결/별도). 재무상태표의 '자본총계' 첫 숫자(당기말). 못 찾으면 None."""
-    for name, word in (("연결", "연결 재무상태표"), ("별도", "재무상태표")):
+    """(원, 연결/별도). 재무상태표의 '자본총계' 당기말. 못 찾으면 None.
+    칸 순서를 믿지 않고(주석 번호 칸이 끼는 표가 있음), 요약재무정보의 자본총계와 같거나 자산총계−부채총계와 같은 칸만 쓴다."""
+    total = re.compile(r"자본(?:의)?총계")
+    short = []
+    for b in blocks:
+        if "table" in b and any("요약" in t for t in b["path"]) and total.fullmatch(row_name(b)):
+            v = next((x for c in b["grid"][1:] if (x := signed(c, b["unit"])) is not None), None)
+            if v is not None:
+                short.append((v, unit_size(b["unit"])))
+    for name, new, old in (("연결", r"^\d+-1\. 연결 재무상태표", r"^\d+\. 연결재무제표$"), ("별도", r"^\d+-1\. 재무상태표", r"^\d+\. 재무제표$")):
+        table, seen = None, {}
         for b in blocks:
-            if "table" in b and re.search(r"^\d+-1\. " + word, b["path"][-1] if b["path"] else ""):
-                if b["grid"] and re.sub(r"\s", "", b["grid"][0]) == "자본총계":
-                    for c in b["grid"][1:]:
-                        v = money(c, b["unit"])
-                        if v:
-                            return v[1], name
+            if "table" not in b or not b["path"] or not (re.search(new, b["path"][-1]) or re.search(old, b["path"][-1])):
+                continue
+            if b["table"] != table:
+                table, seen = b["table"], {}
+            k = row_name(b)
+            if k in ("자산총계", "부채총계"):
+                seen[k] = b
+            if not total.fullmatch(k):
+                continue
+            for i, c in enumerate(b["grid"][1:], 1):
+                v = signed(c, b["unit"])
+                if v is None:
+                    continue
+                if any(abs(v - x) <= size for x, size in short):
+                    return v, name
+                side_by = [signed(seen[x]["grid"][i], b["unit"]) if x in seen and i < len(seen[x]["grid"]) else None for x in ("자산총계", "부채총계")]
+                if None not in side_by and abs(side_by[0] - side_by[1] - v) <= 2 * unit_size(b["unit"]):
+                    return v, name
     return None
+
+
+def unit_size(unit):
+    return next((m for w, m in UNIT_WORDS if w in (unit or "").replace(" ", "")), 1)
 
 
 def booked(blocks):
@@ -774,9 +1154,19 @@ def legal_word(blocks, found):
     if found:
         return "사건 있음"
     text = " ".join(b.get("text") or " ".join(b["cells"]) for b in blocks)
-    if re.search(r"소송사건[^.]{0,20}(해당\s?사항|없)", text):
+    if re.search(r"소송(?:(?!견질|어음|보증|채무|영향|결과|예측|금액|가액|\d\)|\.).){0,50}?(?:해당\s?사항|없(?:음|습|으|다))", text):
         return "회사가 '없음'이라고 적음"
-    return "소송이 적혀 있으나 읽지 못함 (확인 불가)" if re.search(r"계류|피소|제소", text) else "소송을 언급하지 않음"
+    return f"소송이 적혀 있으나 읽지 못함 ({UNKNOWN})" if re.search(r"계류\s?중|피소|제소|소송", text) else "소송을 언급하지 않음"
+
+
+STRONG = re.compile(r"소송가액|소송금액|소송충당부채\s?\(?\s?[\d,]{4,}|피소되|계류\s?중인 (?:중요한 )?소송|소송이 (?:진행|계류)|피고로|피고인 사건")
+
+
+def legal_elsewhere(blocks):
+    """사건을 하나도 못 찾았을 때, 주석과 '그 밖에 투자자…' 장 전체에 소송 글이 남아 있는지. 있으면 '없음'이라고 하지 않는다."""
+    where = notes(blocks)[0] + [b for b in blocks if b["path"] and "그 밖에 투자자" in b["path"][0]]
+    return [s for b in where for t in ([b["text"]] if "text" in b else b["cells"]) for s in SPLIT.split(t)
+            if s and STRONG.search(s) and not NONE.search(s)]
 
 
 def exec_change(ea, eb):
@@ -785,7 +1175,9 @@ def exec_change(ea, eb):
     odd = {n for n, _ in come} & {n for n, _ in gone}
     return {"새 임원": sorted({(n, *eb[(n, y)]) for n, y in come if n not in odd}),
             "나간 임원": sorted({(n, *ea[(n, y)]) for n, y in gone if n not in odd}),
-            "직위 변경": sorted((k[0], ea[k][0], eb[k][0]) for k in ea.keys() & eb.keys() if ea[k][0] != eb[k][0]),
+            "직위 변경": sorted((k[0], ea[k][0], eb[k][0]) for k in ea.keys() & eb.keys()
+                            if ea[k][0] != eb[k][0] and (ea[k][0] != eb[k][1] and eb[k][0] != ea[k][1]
+                                                         or ("대표" in ea[k][0]) != ("대표" in eb[k][0]))),   # '사외이사'를 등기 칸으로 옮겨 적은 것은 변경이 아님
             "출생년월이 다른 같은 이름": sorted(odd)}
 
 
@@ -795,6 +1187,8 @@ def xbrl(blocks):
 
 def compare(old, new, company, year=YEARS[1], rates=None):
     """작년·올해 블록 → 결과 dict. 못 찾은 것은 '변화 없음'이 아니라 '확인 불가'."""
+    company = tuple([company] if isinstance(company, str) else company)
+    was, company = company + affiliates(old), company + affiliates(new)
     res = {"환율": rates or {}, "항목": {}, "자본총계": equity(new), "작년 자본총계": equity(old)}
     io, in_ = item_blocks(old), item_blocks(new)
     for item in ITEMS:
@@ -822,14 +1216,14 @@ def compare(old, new, company, year=YEARS[1], rates=None):
         if b is None:
             res["소송"][place] = None
             continue
-        ca, _ = cases(a, company)
+        ca, _ = cases(a, was)
         cb, n = cases(b, company)
         for c in cb:
             match = [x for x in ca if same_case(c, x)]
             if a is None:
                 c["비교"] = UNKNOWN
             elif match:
-                before = match[0]["금액"]
+                before = min(match, key=lambda x: (x["금액"] != c["금액"], x["입장"] != c["입장"]))["금액"]
                 c["비교"] = "기존" if before == c["금액"] else "기존, 금액 바뀜" if before else "기존, 금액 처음 나옴"
             elif (y := re.match(r"(\d{4})", c["제기일"])) and int(y.group(1)) < year:
                 c["비교"] = "새로 나옴"
@@ -837,6 +1231,7 @@ def compare(old, new, company, year=YEARS[1], rates=None):
             else:
                 c["비교"] = "작년에 같은 형식 없음" if c["형식"] == "xbrl" and not any(x["형식"] == "xbrl" for x in ca) else "새로 나옴"
         res["소송"][place] = {"사건": cb, "말": legal_word(b, cb), "건수": n, "사라짐": [x for x in ca if not any(same_case(c, x) for c in cb)]}
+    res["다른 소송 글"] = [] if any(x and x["사건"] for x in res["소송"].values()) else legal_elsewhere(new)
     if res["소송"]["주석"]:
         link((res["소송"]["본문"] or {}).get("사건"), res["소송"]["주석"]["사건"], res["소송"]["주석"]["건수"])
     res["실제 부채"] = {"작년": booked(old), "올해": booked(new)}
@@ -872,9 +1267,21 @@ def load(code, year, row):
     return parse(read_xml(code, year, row))
 
 
+def decode(data, what=""):
+    """머리말의 encoding은 믿지 않는다 (2018~2022년 접수분은 UTF-8이라고 적고 CP949로 저장됨).
+    한 글자도 틀리지 않게 읽히는 쪽을 쓰고, 둘 다 안 되면 멈춘다. 깨진 글자로 계속하지 않는다."""
+    for enc in ("utf-8", "cp949"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    raise ValueError(f"글자를 읽을 수 없습니다 (UTF-8도 CP949도 아님): {what}")
+
+
 def read_xml(code, year, row):
-    with open(os.path.join(CACHE, f"{code}_{year}_{row['rcept_no']}.xml"), encoding="utf-8", errors="replace") as r:
-        return r.read()
+    name = f"{code}_{year}_{row['rcept_no']}.xml"
+    with open(os.path.join(CACHE, name), "rb") as r:
+        return decode(r.read(), name)
 
 
 def company_name(xml):
@@ -889,7 +1296,7 @@ def run(code, years=YEARS, rates=None):
         import report_fx
         rates = report_fx.year_end(years[1])[0]
     new = filings(code, years[1])[0]                       # 올해: 처음 낸 보고서
-    if code in OLD_COMPANIES:
+    if code not in COMPANIES:
         old = filings(code, years[0])[0]                   # 옛 시험은 처음 낸 보고서만 받았다
     else:
         old = latest(code, years[0], before=new["rcept_dt"])   # 작년: 올해 보고서가 나올 때 볼 수 있던 가장 최근 것
@@ -941,14 +1348,12 @@ def show(code, full=False, years=YEARS):
         print(f"[소송/{place}] {x['말']}, {len(x['사건'])}줄, 건수 표시 {x['건수'] or '-'}, 사라짐 {len(x['사라짐'])}")
         for c in x["사건"]:
             if full or c["비교"] != "기존":
-                who = c["입장"] + ("(세금: 부담)" if c["입장"] == "원고" and burden(c) else "")
+                who = c["입장"] + ("(세금: 부담)" if c["입장"] == "원고" and burden(c) else "") + (" 끝남" if c.get("끝남") else "")
                 print(f"    {c['비교']}{' (' + c['메모'] + ')' if c.get('메모') else ''} | {who} | {won(c['금액'], fx)} | "
                       f"자본 대비 {pct(c['금액'], eq, fx)} | {c['제기일']} "
                       f"{(c['원고'] + '→' + c['피고'] + ' ') if c['원고'] else ''}{c['내용'][:110]}")
     for label, only in (("남아 있는 소송 전체", False), ("새로 나온 소송", True)):
-        e = exposure(r, only)
-        print(f"[{label}] " + (", ".join(f"{who} {won((cur, v), fx)} 자본의 {pct((cur, v), eq, fx)}" for (who, cur), v in sorted(e.items()))
-                               or "금액 없음"))
+        print(f"[{label}] {exposure_text(r, only)}")
     for y, rows in r["실제 부채"].items():
         for t, amt in rows:
             print(f"[실제 부채/{y}] {[won(a) for a in amt]} {t[:200]}")
@@ -988,21 +1393,26 @@ if __name__ == "__main__":
     ap.add_argument("--fetch", action="store_true")
     ap.add_argument("--fetch-old", action="store_true", help="처음 보는 5곳의 옛 보고서 받기")
     ap.add_argument("--old", action="store_true", help="처음 보는 5곳의 옛 보고서 비교")
+    ap.add_argument("--fetch-new", action="store_true", help="합격선 시험 5곳의 옛 보고서 받기")
+    ap.add_argument("--new", action="store_true", help="합격선 시험 5곳의 옛 보고서 비교")
     ap.add_argument("--check", action="store_true", help="티에이치엔 정답 확인")
     ap.add_argument("--full", action="store_true", help="새 글·사라진 글 원문까지")
     ap.add_argument("--code", choices=list(ALL_COMPANIES), help="한 회사만")
     args = ap.parse_args()
-    if args.fetch or args.fetch_old:
+    if args.fetch or args.fetch_old or args.fetch_new:
         try:
-            (fetch_old if args.fetch_old else fetch_all)()
+            fetch_all() if args.fetch else fetch_old(NEW_COMPANIES if args.fetch_new else OLD_COMPANIES)
         except FetchError as e:
             sys.exit(str(e))
     elif args.check:
         sys.exit(0 if check_thn() else 1)
-    elif args.old:
-        for c in ([args.code] if args.code else OLD_COMPANIES):
+    elif args.old or args.new:
+        for c in ([args.code] if args.code else NEW_COMPANIES if args.new else OLD_COMPANIES):
             for pair in OLD_PAIRS:
-                show(c, args.full, pair)
+                if all(filings(c, y) for y in pair):
+                    show(c, args.full, pair)
+                else:
+                    print(f"\n=== {ALL_COMPANIES[c][1]} {pair[0]}→{pair[1]}: 보고서 없음")
     else:
         for c in ([args.code] if args.code else COMPANIES):
             show(c, args.full)

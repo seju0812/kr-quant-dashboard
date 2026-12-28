@@ -57,6 +57,40 @@ XBRL_LEGAL = ("<TABLE><TBODY><TR><TE>법적소송우발부채에 대한 공시</
     [["", "제소(원고)", "피소(피고)"], ["소송 건수", "1", "1"], ["소송 금액, BRA [BRL, 일]", "5,000", ""], ["소송 금액, CNY [CNY, 일]", "", "300"]]))
 
 
+def shown(code_result):
+    """show()가 쓰는 소송 금액 줄."""
+    return rc.exposure_text(code_result), rc.exposure_text(code_result, new_only=True)
+
+
+def test_unread_is_never_none():
+    """가장 위험한 오류: 소송 부분을 못 읽었는데 '금액 없음'이라고 적는 것. 못 읽음, 소송 없음, 금액 안 적힘을 모두 다르게 적는다."""
+    good = report(p(OLD_SUIT))
+    unread = rc.parse(sec(1, "III. 재무에 관한 사항", p("내용")))
+    for old, new in ((good, unread), (unread, unread)):
+        for t in shown(rc.compare(old, new, CO)):
+            assert t.startswith(rc.UNKNOWN) and "없음" not in t, t
+    # 작년을 못 읽었으면 올해 소송이 '새로 나온 것인지' 모른다
+    suit = "당사는 손해배상 관련 소송 1건(소송금액: 42백만원)에 피소되었습니다."
+    now, fresh = shown(rc.compare(unread, report(p(suit)), CO))
+    assert "0.4억원" in now and fresh.startswith(rc.UNKNOWN), (now, fresh)
+    # 회사가 '없음'이라고 적음 / 말이 없음 / 소송은 있으나 금액이 안 적힘
+    none = shown(rc.compare(good, report(p("가. 중요한 소송사건 : 해당사항 없음"), p("계류중인 소송사건은 없습니다.")), CO))[0]
+    assert none.startswith("소송 없음"), none
+    no_amt = shown(rc.compare(good, report(p(OLD_SUIT)), CO))[0]
+    assert no_amt.startswith("금액이 적혀 있지 않음"), no_amt
+    # 금액 칸에 글자가 있는데 못 읽었으면 '안 적힘'이 아니다
+    bad = table([["원고", "피고", "소송의 내용", "소송가액"], ["다라상사", "㈜가나전자", "대여금 청구 사건", "약 3백 (미화)"]])
+    t = shown(rc.compare(good, report(bad), CO))[0]
+    assert t.startswith(rc.UNKNOWN), t
+
+
+def test_legal_text_elsewhere_blocks_none():
+    """읽은 자리에는 소송이 없는데 다른 주석에 소송 글이 있으면 '없음'이라고 하지 않는다."""
+    r = rc.compare(report(p("견질어음 없음")), report(p("견질어음 없음"), p("지급보증 내역"), notes_extra=p(
+        "당기말 현재 기타충당부채는 소송충당부채(700,000천원) 및 복구충당부채(100천원)입니다.")), CO)
+    assert shown(r)[0].startswith(rc.UNKNOWN), shown(r)
+
+
 def test_big_old_suit_is_not_missed():
     """글이 그대로여도 금액이 처음 나온 기존 소송을 잡는다 (바뀐 글만 보면 놓치는 경우)."""
     r = rc.compare(report(p(OLD_SUIT)), report(p(OLD_SUIT, NEW_SUIT), XBRL_LEGAL, xbrl=True), CO)
@@ -253,6 +287,153 @@ def test_fetch_pause_stop_and_no_key():
         except rc.FetchError as e:
             assert KEY not in str(e) and e.__cause__ is None
     assert f.count == 3 and waits == [1.0, 1.0] and KEY not in out.getvalue()
+
+
+def test_strict_decoding():
+    """머리말이 UTF-8이라고 해도 믿지 않는다. 둘 다 안 되면 깨진 채로 가지 않고 멈춘다."""
+    text = '<?xml version="1.0" encoding="utf-8"?><P>우발부채</P>'
+    assert rc.decode(text.encode("utf-8")) == text and rc.decode(text.encode("cp949")) == text
+    try:
+        rc.decode(b"\xff\xfe\x00", "x.xml")
+    except ValueError as e:
+        assert "x.xml" in str(e)
+        return
+    raise AssertionError("못 읽는 글자를 넘김")
+
+
+def old_report(xi="", ii="", note="", equity_rows=(), short="1,000", unit="천원"):
+    """옛 목차 (2021년 3월 접수분까지): 소송은 XI장, 위험 관리는 II장의 문단. 자본총계에 작은 제목이 없음."""
+    filler = "".join(p(f"{i}. 주석제목{chr(44032 + i)}&cr;설명 문장") for i in range(1, 30))
+    return rc.parse(
+        sec(1, "II. 사업의 내용", p("1. 사업의 개요", "개요 글") + ii)
+        + sec(1, "III. 재무에 관한 사항", sec(2, "1. 요약재무정보", table([["구분", "당기"], ["자본총계", short]], unit="백만원"))
+              + sec(2, "2. 연결재무제표", table([["과목", "주석", "당기", "전기"], *equity_rows], unit=unit))
+              + sec(2, "3. 연결재무제표 주석", filler + note) + sec(2, "4. 재무제표", "") + sec(2, "5. 재무제표 주석", ""))
+        + sec(1, "XI. 그 밖에 투자자 보호를 위하여 필요한 사항", xi))
+
+
+TALL = table([["구분", "내용"], ["소제기일", "2016. 1. 20."], ["소송 당사자", "원고 : 다라상사 피고 : ㈜가나전자 외 2명"],
+              ["소송의 내용", "물품대금 청구"], ["소송가액", "1억 5,000만원 (약 USD 130,000)"], ["진행상황", "1심 진행중"]])
+DONE = table([["구분", "내용"], ["소제기일", "2014. 1. 2."], ["소송 당사자", "원고(반소피고) : ㈜가나전자 피고(반소원고) : 마바조합"],
+              ["소송의 내용", "공사대금"], ["소송가액", "- 본소 : EUR 200 - 반소 : EUR 800"], ["진행상황", "2심"], ["향후 소송일정", "소송 절차 종결"]])
+
+
+def test_old_layout_vertical_table():
+    """옛 목차의 소송 표(세로). 표 앞 제목을 다른 사건으로 세지 않고, 반소는 입장을 뒤집고, 끝난 소송은 합계에서 뺀다."""
+    xi = p("1. 공시사항", "해당사항 없음", "2. 중요한 소송사건", "① 물품대금 청구소송 (서울중앙지방법원 2016가합1)") + TALL + p("② 공사대금 소송") + DONE \
+        + p("3. 견질 또는 담보용 어음", "해당사항 없음")
+    r = rc.compare(old_report(xi), old_report(xi), CO)
+    got = [(c["입장"], c["금액"], c["끝남"], c["비교"]) for c in r["소송"]["본문"]["사건"]]
+    assert got == [("피고", ("KRW", 150e6), False, "기존"), ("원고", ("EUR", 200.0), True, "기존"), ("피고", ("EUR", 800.0), True, "기존")], got
+    assert rc.exposure(r) == {("부담", "KRW"): 150e6}
+    assert not any("견질" in b.get("text", "") for b in rc.item_blocks(old_report(xi))["소송·우발부채"]["본문"])
+
+
+def test_old_layout_equity_skips_note_column():
+    """주석 번호 칸(29)을 자본총계로 읽지 않는다. 요약재무정보와도 자산−부채와도 안 맞으면 확인 불가. 자본잠식은 음수."""
+    def eq(rows, **k):
+        return rc.equity(old_report(equity_rows=rows, **k))
+    assert eq([["자 본 총 계", "29", "1,000,000", "900,000"]]) == (1e9, "연결")
+    assert eq([["자산총계", "", "500", "1"], ["부채총계", "", "800", "1"], ["Ⅲ.자본총계", "29", "(300)", "1"]], short="") == (-300e3, "연결")
+    assert eq([["자본총계", "29", "777", "1"]]) is None
+
+
+def test_old_note_headings():
+    """줄바꿈 뒤 제목, 띄어 쓴 제목, 점 앞 띄어쓰기. 다음 주석이 섞이지 않아야 한다."""
+    note = p("앞 주석의 끝 문장입니다.&cr;&cr;30 . 우 발 부 채와 약정사항&cr;(1) 손해배상 소송에 피소되었습니다.", "31 . 범주별 금융상품&cr;다른 주석 글", "32. 재무위험관리&cr;위험 글")
+    text = " ".join(b.get("text", "") for b in rc.note(old_report(note=note), ("우발",)))
+    assert "피소" in text and "앞 주석" not in text and "범주별" not in text, text
+    assert "위험 글" in rc.note(old_report(note=note), ("재무위험관리",))[0]["text"]
+
+
+def test_old_layout_risk_section():
+    r = rc.item_blocks(old_report(ii=p("7 )시장위험과 위험관리&cr;환율 위험 글", "가. 외화위험", "8 )파생상품 거래 현황", "거래 글")))
+    text = " ".join(b.get("text", "") for b in r["위험 관리"]["본문"])
+    assert "외화위험" in text and "거래 글" not in text and "개요" not in text
+
+
+def test_affiliate_name_boundary():
+    """종속회사 '한국공항'이 '한국공항공사'에 걸리면 안 된다."""
+    us = (CO, "한국공항(주)")
+    assert rc.side("홍길동", "한국공항㈜", us) == "피고" and rc.side("㈜가나전자", "한국공항공사", us) == "원고"
+    assert rc.side("다라", "주식회사 가나전자 아시아나", us) == "피고" and rc.side("다라", "가나전자의 자회사", us) == "피고"
+
+
+def test_money_forms():
+    m = rc.prose_money
+    assert m("소송가액 1억 5,000만원") == [("KRW", 150e6)] and m("2,224,037 천원") == [("KRW", 2224037e3)]
+    assert m("US$ 3백만") == [("USD", 3e6)] and m("미화 1,000달러") == [("USD", 1000.0)] and m("USD 26,000천") == [("USD", 26e6)]
+    assert m("1건, 42백만원(전기말 2건, 43.5백만원)") == [("KRW", 42e6)]
+    assert m("원고 797명") == [] and m("1,858,623 (백만원)") == [("KRW", 1858623e6)]
+
+
+def test_both_sides_in_one_sentence():
+    def got(s):
+        return [(c["입장"], c["금액"]) for c in rc.prose_cases([s])]
+    want = [("원고", ("KRW", 100e6)), ("피고", ("KRW", 200e6))]
+    assert got("원고로 계류 중인 소송은 2건이며 소송가액은 100백만원이고, 피고로 계류 중인 소송은 3건이며 소송가액은 200백만원입니다") == want
+    assert got("회사가 원고로 계류 중인 소송 2건과 피고로 계류 중인 소송 3건의 소송가액은 각각 100백만원과 200백만원입니다") == want
+
+
+def test_count_table_and_party_column():
+    t = table([["구분", "건수", "소송금액"], ["원고", "2", "100"], ["피고", "3", "200"], ["합계", "5", "300"]], unit="백만원")
+    got = [(c["입장"], c["금액"]) for c in rc.cases(rc.parse(sec(1, "가", t)), CO)[0]]
+    assert got == [("원고", ("KRW", 100e6)), ("피고", ("KRW", 200e6))], got
+    t = table([["소송 당사자", "소송내용", "소송가액"], ["원고: 다라상사 피고: 당사", "대여금", "300"]], unit="천원")
+    got = [(c["입장"], c["금액"]) for c in rc.cases(rc.parse(sec(1, "가", t)), CO)[0]]
+    assert got == [("피고", ("KRW", 300e3))], got
+
+
+def test_others_and_settled_suits_not_counted():
+    one = lambda s: rc.prose_cases([s], None, (CO,))      # noqa: E731
+    c = one("시민들로부터 인천광역시장을 피고로 지원금 환수를 요구하는 소송이 진행되어 대법원 판결이 있었습니다")[0]
+    assert c["입장"] == "제3자" and not rc.live(c)
+    c = one("미국에서 제기된 집단 소송에서 원고측과 USD 65,000천을 지급하고 소송을 종결하기로 합의하였습니다")[0]
+    assert c["금액"] is None and not rc.live(c)
+    assert one("해상계류장을 개장하여 영업 중으로 사업을 진행하고 있습니다") == []
+
+
+def test_no_impact_is_not_no_suit():
+    """'소송 결과가 미치는 영향은 없습니다'를 '소송 없음'으로 읽지 않는다."""
+    b = [{"text": "소송의 최종 결과가 재무제표에 미치는 영향은 없습니다.", "path": ()}]
+    assert rc.UNKNOWN in rc.legal_word(b, [])
+
+
+def test_unit_does_not_leak_to_later_table():
+    b = rc.parse(sec(1, "가", table([["가", "나"], ["1", "2"]], unit="백만원") + p("다른 이야기를 하는 문단입니다.") + table([["다", "라"], ["3", "4"]])))
+    assert [x["unit"] for x in b if "table" in x and x["cells"][0] == "3"] == [None]
+
+
+def test_title_moved_to_registration_column():
+    old, new = {("김하나", "1960.01"): ("사외이사", "등기임원")}, {("김하나", "1960.01"): ("이사", "사외이사")}
+    assert rc.exec_change(old, new)["직위 변경"] == []
+
+
+def test_table_side_from_lead_sentence():
+    """원고·피고 칸이 없거나 이름을 모르는 표는 바로 앞 글의 입장을 쓴다."""
+    def got(lead, head, row):
+        return [(c["입장"], c["금액"]) for c in rc.cases(rc.parse(sec(1, "가", p(lead) + table([head, row], unit="천원"))), CO)[0] if c["형식"] == "표"]
+    lead = "당기말 현재 당사가 피고로 계류중인 소송은 다음과 같습니다."
+    assert got(lead, ["계류법원", "사건내용", "소송금액"], ["서울지법", "손해배상", "500"]) == [("피고", ("KRW", 500e3))]
+    assert got("소송 내역은 다음과 같습니다.", ["원고", "사건내용", "소송금액"], ["다라상사", "손해배상", "500"]) == [("피고", ("KRW", 500e3))]
+    assert got("소송 내역은 다음과 같습니다.", ["계류법원", "사건내용", "소송금액"], ["서울지법", "손해배상", "500"]) == [(rc.UNKNOWN, ("KRW", 500e3))]
+    both = "연결회사가 원고로 계류중인 소송은 2건이며, 피고로 계류중인 소송은 3건입니다. 현황은 아래와 같습니다."
+    assert got(both, ["원고", "피고", "소송가액"], ["다라상사", "코리아신탁 외2", "500"]) == [(rc.UNKNOWN, ("KRW", 500e3))]
+    assert got("판매 계약은 다음과 같습니다.", ["계약상대방", "계약내용", "계약금액"], ["다라상사", "제품 판매", "500"]) == []
+    assert got("약정 내역은 다음과 같습니다.", ["금융기관", "약정내용", "한도금액"], ["하나은행", "일반대출", "500"]) == []
+
+
+def test_old_section_stops_at_inline_heading():
+    r = rc.item_blocks(old_report(p("2. 우발채무 등", "당사가 피고인 사건 총 1건(소송가액 100,000천원)이 계류 중입니다. 3. 제재현황 등 그 밖의 사항") + p("상관없는 글")))
+    text = " ".join(b.get("text", "") for b in r["소송·우발부채"]["본문"])
+    assert "100,000천원" in text and "제재" not in text and "상관없는" not in text
+
+
+def test_becoming_ceo_is_a_change():
+    """등기 칸으로 옮겨 적은 직위는 변경이 아니지만, 대표이사가 된 것은 변경이다."""
+    r = rc.exec_change({("가", "1970.01"): ("사내이사", "등기임원"), ("나", "1960.01"): ("사외이사", "등기임원")},
+                       {("가", "1970.01"): ("대표이사", "사내이사"), ("나", "1960.01"): ("이사", "사외이사")})
+    assert r["직위 변경"] == [("가", "사내이사", "대표이사")]
 
 
 if __name__ == "__main__":
