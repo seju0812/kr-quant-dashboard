@@ -248,7 +248,7 @@ def test_executives():
 def test_spacing_and_numbers_do_not_make_new_text():
     a = ["회사는 2024년 말 현재 차입금 300억원의 이자율 위험에 노출되어 있습니다"]
     b = ["회사는 2025년말 현재 차입금 450억원의 이자율위험에 노출되어있습니다"]
-    assert rc.unmatched(b, a) == [] and rc.similarity(a, b)["코사인"] > 0.999
+    assert rc.unmatched(b, a) == [] and rc.similarity(a * 9, b * 9)["코사인"] > 0.999
     assert rc.similarity([], b) is None
 
 
@@ -434,6 +434,70 @@ def test_becoming_ceo_is_a_change():
     r = rc.exec_change({("가", "1970.01"): ("사내이사", "등기임원"), ("나", "1960.01"): ("사외이사", "등기임원")},
                        {("가", "1970.01"): ("대표이사", "사내이사"), ("나", "1960.01"): ("이사", "사외이사")})
     assert r["직위 변경"] == [("가", "사내이사", "대표이사")]
+
+
+SAME = ["당사는 원재료 가격과 환율의 변동에 따른 위험을 줄이기 위해 매달 위험관리위원회를 열어 대응 방안을 정하고 있습니다.",
+        "제12기 매출은 2016년 12월 31일 기준 3,821백만원으로 전기보다 12.5% 늘었으며, 신제품 판매가 주된 원인입니다.",
+        "차입금의 이자율이 1% 오르면 당기 순이익은 45백만원 줄어들 것으로 추정하고 있으며, 그 밖의 영향은 중요하지 않습니다."]
+OTHER = ["우리 조합 어선들이 새벽 바다에서 잡은 고등어를 부산 어시장 경매에 넘기고 나면 얼음 창고가 텅 비게 된다.",
+         "할머니께서 물려주신 낡은 재봉틀로 겨울 외투를 고쳐 입으며 골목 끝 빵집까지 걸어가는 아침이 참 좋았다.",
+         "산꼭대기 천문대 망원경은 구름 낀 날이면 덮개를 씌워 두고, 맑은 밤에만 별자리 사진을 찍도록 정해 두었다."]
+
+
+def score(a, b):
+    s = rc.similarity(a, b)
+    return None if s is None else 1 - s["코사인"]
+
+
+def test_score_zero_when_same_and_near_one_when_different():
+    assert abs(score(SAME, SAME)) < 1e-9 and abs(score(SAME, SAME[::-1])) < 1e-9
+    assert score(SAME, OTHER) > 0.95
+    half = score(SAME, SAME[:2] + OTHER[:1])      # 일부만 바뀌면 그 사이
+    assert 0.1 < half < 0.7, half
+    assert half < score(SAME, SAME[:1] + OTHER[:2]) < score(SAME, OTHER)
+
+
+def test_score_ignores_numbers_dates_terms():
+    now = [s.replace("제12기", "제13기").replace("2016년 12월 31일", "2017년 1월 2일").replace("3,821백만원", "12,004백만원")
+           .replace("12.5%", "7%").replace("1%", "0.5%").replace("45백만원", "1,045백만원") for s in SAME]
+    assert now != SAME and score(SAME, now) < 0.01
+    assert rc.unmatched(now, SAME) == []
+
+
+def test_score_unknown_when_missing_or_short():
+    assert score(SAME, []) is None and score([], SAME) is None and score([], []) is None
+    short = ["회사의 중요한 소송사건은 해당사항이 없습니다."]
+    assert len(rc.mask(short[0])) < rc.MIN_SCORE and score(short, SAME) is None and score(short, short) is None
+    item = lambda v: {"닮음": None if v is None else {"코사인": 1 - v}}      # noqa: E731
+    res = lambda *v: {"항목": {**{(i, "본문"): item(x) for i, x in zip(rc.ITEMS, v)}, ("위험 관리", "주석"): item(1.0)}}      # noqa: E731
+    a = rc.score_a(res(0.1, 0.2, 0.3, None))
+    assert abs(a[0] - 0.2) < 1e-9 and a[1] == 3                # 주석은 넣지 않는다
+    assert rc.score_a(res(0.1, 0.2, None, None)) is None       # 두 항목뿐이면 회사 점수도 확인 불가
+    one_year = rc.compare(report(p(OLD_SUIT)), rc.parse(sec(1, "III. 재무에 관한 사항", p("내용"))), CO)
+    assert rc.score_a(one_year) is None
+
+
+def test_sentence_cut_elsewhere_is_not_new():
+    """문장을 끊은 자리만 달라졌으면 새 글도 사라진 글도 아니다. 정말 새 글은 그대로 잡는다."""
+    blocks = lambda *t: rc.parse(sec(1, "가", p(*t)))      # noqa: E731
+    head, body = "라. 위험을 다루는 회사의 정책에 관한 사항", "당사는 환율이 오르내릴 때의 손실을 줄이려고 선도계약을 맺고 있습니다."
+    new = "다만 올해부터는 구리 가격 변동에 대비한 스왑 계약도 새로 체결하였습니다."
+    a, b = blocks(head, body), blocks(head + " " + body + " " + new)
+    sa, sb = rc.sentences(a), rc.sentences(b)
+    assert rc.unmatched(sa, sb, rc.shingles(b)) == []
+    assert rc.unmatched(sb, sa, rc.shingles(a)) == [new.rstrip(".")]
+
+
+def test_old_section_with_parenthesis_heading():
+    """'(3). 시장위험과 위험관리'처럼 괄호 번호인 제목도 큰 제목으로 읽고, '나.' 같은 작은 제목에서 멈추지 않는다."""
+    ii = p("(2) 매출에 관한 사항", "매출 설명입니다.", "(3). 시장위험과 위험관리", "가. 시장위험", "환율 위험입니다.", "나. 신용위험", "거래처 위험입니다.",
+           "(5) 파생상품 거래 현황", "해당사항 없음")
+    text = " ".join(b["text"] for b in rc.item_blocks(old_report(ii=ii))["위험 관리"]["본문"])
+    assert "환율 위험" in text and "거래처 위험" in text and "파생상품" not in text and "매출" not in text
+    # 큰 제목('3. …')이 있으면 다른 곳의 괄호 제목을 덧붙이지 않는다
+    ii = p("2. 시장위험과 위험관리", "환율 위험입니다.", "3. 파생상품 거래 현황", "(1) 위험관리 목적의 계약", "해당사항 없음")
+    text = " ".join(b["text"] for b in rc.item_blocks(old_report(ii=ii))["위험 관리"]["본문"])
+    assert "환율 위험" in text and "해당사항" not in text
 
 
 if __name__ == "__main__":

@@ -56,9 +56,17 @@ NEW_COMPANIES = {
     "010280": ("00138303", "아이티센엔텍", "코스닥·작은 회사", "정보기술 서비스"),
     "068400": ("00201450", "SK렌터카", "코스피, 나중에 상장폐지", "자동차 임대"),
 }
+# 글 비교 시험 (REPORT_CHANGE_PLAN.md 17·20절). 원문을 보기 전에 같은 방법으로 정함 (2026-12-28, 난수 20261229)
+TEXT_COMPANIES = {
+    "011170": ("00165413", "롯데케미칼", "코스피·큰 회사", "화학"),
+    "155660": ("00110608", "DSR", "코스피·작은 회사", "1차 금속(와이어로프)"),
+    "074600": ("00468374", "원익큐엔씨", "코스닥·큰 회사", "석영유리 부품"),
+    "060540": ("00379229", "에스에이티", "코스닥·작은 회사", "정밀기기"),
+    "057880": ("00410739", "푸른소나무", "코스닥, 나중에 상장폐지", "DART 업종코드 872"),
+}
 OLD_PAIRS = ((2016, 2017), (2020, 2021))
 MAX_OLD_REPORTS = 20
-ALL_COMPANIES = {**COMPANIES, **OLD_COMPANIES, **NEW_COMPANIES}
+ALL_COMPANIES = {**COMPANIES, **OLD_COMPANIES, **NEW_COMPANIES, **TEXT_COMPANIES}
 UNKNOWN = "확인 불가"
 
 
@@ -261,12 +269,18 @@ def parse(xml):
 
 
 HEAD = re.compile(r"^(\d{1,2}|[가-하])\s?([.)])\s?([^\d\s].*)$")     # '3. 제목', '3 )제목', '31 . 제목', '가. 제목'
+HEAD_PAREN = re.compile(r"^\((\d{1,2})(\))\s?\.?\s?([^\d\s].*)$")     # '(3) 제목', '(3). 제목'
 ORDER = "가나다라마바사아자차카타파하"
 
 
 def heading(b):
     """문단이 번호 붙은 제목으로 시작하면 (번호, 모양, 띄어쓰기를 없앤 제목). 아니면 None."""
-    if "text" not in b or not (m := HEAD.match(b["text"])):
+    if "text" not in b:
+        return None
+    if m := HEAD_PAREN.match(b["text"]):
+        line = HEAD_PAREN.match(b.get("line", ""))
+        return (int(m.group(1)), "(수)", re.sub(r"\s", "", (line or m).group(3))[:30]) if int(m.group(1)) else None
+    if not (m := HEAD.match(b["text"])):
         return None
     no = int(m.group(1)) if m.group(1).isdigit() else ORDER.find(m.group(1)) + 1
     line = HEAD.match(b.get("line", ""))
@@ -399,8 +413,9 @@ def section(blocks, *words):
     return [b for b in blocks if any(all(w in t for w in words) for t in b["path"])]
 
 
-def part(blocks, chapter, title, stop=None):
-    """옛 목차: chapter 장 안에서 번호 붙은 제목에 title이 들어간 부분. 같은 모양의 다음 번호가 나오면 끝난다."""
+def part(blocks, chapter, title, stop=None, paren=False):
+    """옛 목차: chapter 장 안에서 번호 붙은 제목에 title이 들어간 부분. 같은 모양의 다음 번호가 나오면 끝난다.
+    '(3) 제목' 꼴은 보통 작은 제목이라, '3. 제목' 꼴로 하나도 못 찾았을 때만 본다."""
     out, on = [], None
     for b in blocks:
         if not b["path"] or not re.search(chapter, b["path"][0]):
@@ -409,7 +424,7 @@ def part(blocks, chapter, title, stop=None):
         h = heading(b)
         if on and h and h[1] == on[1] and on[0] < h[0] <= on[0] + 2:
             on = None
-        if not on and h and re.search(title, h[2]):
+        if not on and h and (h[1] == "(수)") == paren and re.search(title, h[2]):
             on = h
         if on and stop and "text" in b and (m := re.search(stop, b["text"])):      # 다음 제목이 줄바꿈 없이 같은 문단에 붙어 있음
             if b["text"][:m.start()].strip():
@@ -418,7 +433,7 @@ def part(blocks, chapter, title, stop=None):
             continue
         if on and not b.get("title"):
             out.append(b)
-    return out
+    return out or ([] if paren else part(blocks, chapter, title, stop, True))
 
 
 def loose_legal(blocks):
@@ -500,7 +515,8 @@ def item_blocks(blocks):
     legal = section(blocks, "우발부채 등에 관한 사항") or part(blocks, "그 밖에 투자자", "소송|우발", r"\d{1,2}\s?[.)]\s?제재\s?(?:현황|등)") or loose_legal(blocks)
     legal_note = note(blocks, ("우발", "소송", "계류")) or note(blocks, ("약정",))
     out["소송·우발부채"] = {"본문": legal or None, "주석": legal_note}
-    out["위험 관리"] = {"본문": section(blocks, "위험관리 및 파생거래") or part(blocks, "사업의 내용", "위험관리|시장위험") or None,
+    out["위험 관리"] = {"본문": section(blocks, "위험관리 및 파생거래") or part(blocks, "사업의 내용", "위험관리")
+                    or part(blocks, "사업의 내용", "시장위험") or None,
                     "주석": note(blocks, ("재무위험관리", "금융위험관리")) or note(blocks, ("위험관리",))}
     out["임원 변경"] = {"본문": section(blocks, "임원 및 직원", "현황") or None}
     out["경영진단"] = {"본문": section(blocks, "이사의 경영진단") or None}
@@ -511,6 +527,10 @@ def item_blocks(blocks):
 
 SPLIT = re.compile(r"(?<=[다음함임됨])\s?\.\s*|(?=\(\*\d{1,2}\)\s?[^\d])|(?=\(\d{1,2}\)\s?[^\d])|(?=[①-⑳])|(?<=\s)(?=[가-하]\.\s)|(?<=\s)(?=\d{1,2}\.\s?[^\d\s])")
 NEW_SIM = 0.5     # 작년 모든 문장과 이보다 덜 닮으면 새 글
+SHINGLE, HELD = 8, 0.8     # 다만 8글자 조각의 80% 이상이 작년 글 전체에 그대로 있으면 새 글이 아님 (문장을 끊은 자리만 다른 경우)
+SCORE_N = 5       # 점수 A는 5글자 조각의 코사인으로 센다. 2글자는 아무 관계 없는 한국어 글도 절반쯤 닮게 나온다
+MIN_SCORE = 100   # 어느 해든 글이 이보다 짧으면(띄어쓰기·문장부호 뺀 글자 수) 점수 대신 확인 불가. 문장 두세 개라 하나만 바뀌어도 점수가 크게 뛴다
+MIN_ITEMS = 3     # 점수 A의 본문 네 항목 중 점수가 있는 것이 이보다 적으면 회사 점수도 확인 불가
 MIN_LEN = 15
 
 
@@ -531,8 +551,8 @@ def sentences(blocks):
 
 
 def mask(s):
-    """띄어쓰기·문장부호를 없애고 숫자를 0으로. 해마다 띄어쓰기가 달라져서 글자 단위로 비교한다."""
-    return re.sub(r"\d+", "0", re.sub(r"[\s,.ㆍ·\-※'\"“”‘’:;]", "", s))
+    """띄어쓰기·문장부호·괄호를 없애고 숫자를 0으로. 해마다 띄어쓰기가 달라져서 글자 단위로 비교한다."""
+    return re.sub(r"\d+", "0", re.sub(r"[\W_]", "", s))
 
 
 def grams(s, n=3):
@@ -540,12 +560,20 @@ def grams(s, n=3):
     return {m[i:i + n] for i in range(max(1, len(m) - n + 1))}
 
 
-def unmatched(a, b):
-    """a 문장 중 b의 어느 문장과도 NEW_SIM 이상 닮지 않은 것 (닮음 = 3글자 조각 자카드)."""
+def shingles(blocks):
+    """그 항목의 글 전체(문단과 표의 칸, 전기 표 제외)에 나온 SHINGLE글자 조각."""
+    m = mask("".join(t for b in blocks if b.get("period") != "전기" for t in ([b["text"]] if "text" in b else b["cells"])))
+    return {m[i:i + SHINGLE] for i in range(len(m) - SHINGLE + 1)}
+
+
+def unmatched(a, b, whole=frozenset()):
+    """a 문장 중 b의 어느 문장과도 NEW_SIM 이상 닮지 않고(3글자 조각 자카드), 다른 해 글 전체(whole)에 그대로 있지도 않은 것."""
     gb = [grams(x) for x in b]
     out = []
     for s in a:
-        g = grams(s)
+        g, k = grams(s), grams(s, SHINGLE)
+        if len(k & whole) >= HELD * len(k):
+            continue
         if not any(len(g & h) / len(g | h) >= NEW_SIM for h in gb if min(len(g), len(h)) / max(len(g), len(h)) >= NEW_SIM):
             out.append(s)
     return out
@@ -556,19 +584,28 @@ def numbers(texts):
 
 
 def similarity(a, b):
-    """논문식 점수 재료: 두 해 글 전체의 코사인·자카드 (숫자 가림, 2글자 조각). 어느 쪽이든 비면 None."""
+    """점수 A 재료: 두 해 글 전체의 코사인·자카드 (숫자 가림, SCORE_N글자 조각). 어느 해든 MIN_SCORE글자보다 짧으면 None."""
+    if min(sum(len(mask(s)) for s in x) for x in (a, b)) < MIN_SCORE:
+        return None
+
     def count(ss):
         c = Counter()
         for s in ss:
             m = mask(s)
-            c.update(m[i:i + 2] for i in range(len(m) - 1))
+            c.update(m[i:i + SCORE_N] for i in range(len(m) - SCORE_N + 1))
         return c
     x, y = count(a), count(b)
     if not x or not y:
         return None
     dot = sum(v * y[k] for k, v in x.items())
     norm = math.sqrt(sum(v * v for v in x.values()) * sum(v * v for v in y.values()))
-    return {"코사인": dot / norm, "자카드": len(x.keys() & y.keys()) / len(x.keys() | y.keys())}
+    return {"코사인": min(1.0, dot / norm), "자카드": len(x.keys() & y.keys()) / len(x.keys() | y.keys())}
+
+
+def score_a(res):
+    """점수 A = 본문 네 항목의 (1 − 코사인) 평균. 0이면 그대로, 1이면 완전히 다름. 항목이 MIN_ITEMS개보다 적으면 None (확인 불가)."""
+    v = [1 - x["닮음"]["코사인"] for (_, place), x in res["항목"].items() if place == "본문" and x.get("닮음")]
+    return (sum(v) / len(v), len(v)) if len(v) >= MIN_ITEMS else None
 
 
 # ---------- 소송 (참고용, 점수에 쓰지 않음: REPORT_CHANGE_PLAN.md 17절) ----------
@@ -1204,7 +1241,7 @@ def compare(old, new, company, year=YEARS[1], rates=None):
                 res["항목"][(item, place)] = {"상태": "글 없음", "이유": "제목은 있으나 비교할 문장이 없음 (표만 있거나 해당사항 없음)"}
                 continue
             res["항목"][(item, place)] = {
-                "상태": "비교함", "문장": (len(sa), len(sb)), "새 글": unmatched(sb, sa), "사라진 글": unmatched(sa, sb),
+                "상태": "비교함", "문장": (len(sa), len(sb)), "새 글": unmatched(sb, sa, shingles(a)), "사라진 글": unmatched(sa, sb, shingles(b)),
                 "새 숫자": sorted(numbers(sb) - numbers(sa)), "닮음": similarity(sa, sb),
                 "형식 바뀜": xbrl(a) != xbrl(b)}
     # 임원
@@ -1334,13 +1371,15 @@ def show(code, full=False, years=YEARS):
             continue
         s = x["닮음"]
         print(f"[{item}/{place}] 문장 {x['문장'][0]}→{x['문장'][1]}, 새 글 {len(x['새 글'])}, 사라진 글 {len(x['사라진 글'])}, "
-              f"새 숫자 {len(x['새 숫자'])}, 코사인 {s['코사인']:.3f}, 자카드 {s['자카드']:.3f}"
+              f"새 숫자 {len(x['새 숫자'])}, " + (f"바뀐 정도 {1 - s['코사인']:.3f}, 자카드 {s['자카드']:.3f}" if s else f"바뀐 정도 {UNKNOWN} (한 해라도 {MIN_SCORE}글자 미만)")
               + (" ※ 주석 형식이 바뀌어 글 비교를 믿기 어려움" if x["형식 바뀜"] else ""))
         if full:
             for t in x["새 글"]:
                 print("    + " + t[:220])
             for t in x["사라진 글"]:
                 print("    - " + t[:220])
+    a = score_a(r)
+    print(f"[점수 A] {f'{a[0]:.3f} (본문 {a[1]}개 항목)' if a else UNKNOWN}")
     print(f"[임원] {r['임원'] if r['임원'] else UNKNOWN}")
     print("[소송] 참고용, 점수에 쓰지 않음")
     for place, x in r["소송"].items():
@@ -1397,19 +1436,21 @@ if __name__ == "__main__":
     ap.add_argument("--old", action="store_true", help="처음 보는 5곳의 옛 보고서 비교")
     ap.add_argument("--fetch-new", action="store_true", help="합격선 시험 5곳의 옛 보고서 받기")
     ap.add_argument("--new", action="store_true", help="합격선 시험 5곳의 옛 보고서 비교")
+    ap.add_argument("--fetch-text", action="store_true", help="글 비교 시험 5곳의 옛 보고서 받기")
+    ap.add_argument("--text", action="store_true", help="글 비교 시험 5곳의 옛 보고서 비교")
     ap.add_argument("--check", action="store_true", help="티에이치엔 정답 확인")
     ap.add_argument("--full", action="store_true", help="새 글·사라진 글 원문까지")
     ap.add_argument("--code", choices=list(ALL_COMPANIES), help="한 회사만")
     args = ap.parse_args()
-    if args.fetch or args.fetch_old or args.fetch_new:
+    if args.fetch or args.fetch_old or args.fetch_new or args.fetch_text:
         try:
-            fetch_all() if args.fetch else fetch_old(NEW_COMPANIES if args.fetch_new else OLD_COMPANIES)
+            fetch_all() if args.fetch else fetch_old(TEXT_COMPANIES if args.fetch_text else NEW_COMPANIES if args.fetch_new else OLD_COMPANIES)
         except FetchError as e:
             sys.exit(str(e))
     elif args.check:
         sys.exit(0 if check_thn() else 1)
-    elif args.old or args.new:
-        for c in ([args.code] if args.code else NEW_COMPANIES if args.new else OLD_COMPANIES):
+    elif args.old or args.new or args.text:
+        for c in ([args.code] if args.code else TEXT_COMPANIES if args.text else NEW_COMPANIES if args.new else OLD_COMPANIES):
             for pair in OLD_PAIRS:
                 if all(filings(c, y) for y in pair):
                     show(c, args.full, pair)
