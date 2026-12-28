@@ -8,6 +8,7 @@
   .venv/bin/python report_change.py --fetch-old # 처음 보는 5곳의 옛 보고서 (최대 20개), --old 로 비교
 
 외화는 ECOS 기말 매매기준율(report_fx.py)로 바꾼다. 없는 통화는 확인 불가.
+소송 추출(목록·금액·합계)은 참고용, 점수에 쓰지 않음: 새 회사 시험 불합격 (REPORT_CHANGE_PLAN.md 16·17절).
 주가·수익률은 읽지도 계산하지도 않는다. 소송 금액은 청구액이고 예상 손실이 아니다.
 """
 import argparse
@@ -570,7 +571,7 @@ def similarity(a, b):
     return {"코사인": dot / norm, "자카드": len(x.keys() & y.keys()) / len(x.keys() | y.keys())}
 
 
-# ---------- 소송 ----------
+# ---------- 소송 (참고용, 점수에 쓰지 않음: REPORT_CHANGE_PLAN.md 17절) ----------
 
 LEGAL = re.compile(r"소송|피소|제소|계류(?!장|시설)|중재")
 CORP = re.compile(r"\(주\)|㈜|주식회사|\(유\)|\s")
@@ -1341,6 +1342,7 @@ def show(code, full=False, years=YEARS):
             for t in x["사라진 글"]:
                 print("    - " + t[:220])
     print(f"[임원] {r['임원'] if r['임원'] else UNKNOWN}")
+    print("[소송] 참고용, 점수에 쓰지 않음")
     for place, x in r["소송"].items():
         if x is None:
             print(f"[소송/{place}] {UNKNOWN}")
