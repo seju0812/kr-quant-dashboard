@@ -1,7 +1,7 @@
 """총이익 ÷ 자산총계 자료 시험 (PROFIT_PLAN.md). DART만 쓴다. 주가와 수익률은 읽지 않는다.
 
   점수 = 매출총이익 ÷ 자산총계. 매출총이익이 없으면 매출액 − 매출원가. 매출원가를 따로 적지 않으면 '확인 불가'.
-  python profit_data.py --fetch   시험 30곳(PICKS) 자료 받기 (요청 수를 profit_cache/requests.txt에 적고 LIMIT에서 멈춤)
+  python profit_data.py --fetch   시험 30곳(PICKS) 자료 받기 (요청 수를 profit_cache/requests2.txt에 적고 LIMIT에서 멈춤)
   python profit_data.py --run     60칸 계산해서 profit_test.csv에 저장
 """
 import argparse
@@ -20,7 +20,7 @@ import report_change as rc
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HERE, "profit_cache")       # 이번에 받은 것. git에 올리지 않음
 OLD_CACHE = os.path.join(HERE, "dart_cache")     # 전에 받아 둔 재무제표 (읽기만)
-LIMIT = 148                                      # 이번 작업에서 쓸 DART 요청 수
+LIMIT = 245                                      # 이번 작업에서 쓸 DART 요청 수
 UNKNOWN = "확인 불가"
 NO_COGS, NO_API, GONE, OTHER = "매출원가 없음", "API에 자료 없음", "상장폐지", "기타"
 
@@ -100,52 +100,117 @@ def measure(rows):
     return {"상태": "찾음", "총이익": g, "자산": assets, "방법": how, "재료": used + [("자산총계", assets)]}
 
 
-ROW_NAMES = {"총이익": GROSS, "매출액": SALES, "매출원가": COGS, "자산총계": ASSETS}
+# ---------- 처음 낸 보고서의 원문 읽기 ----------
+
+SECTION = re.compile(r"[\d.\-]*(연결)?(?:재무제표|재무상태표|(?:포괄)?손익계산서(?:[및와/,]?(?:연결)?포괄손익계산서)?)")
+TERM = re.compile(r"(?:제)?(\d{1,3})\(?[당전]{0,3}\)?기")
+YEAR = re.compile(r"(20\d\d)[.년/-]")
+MAX_WON = 10**15                        # 자산이 1,000조 원을 넘으면 단위를 잘못 읽은 것으로 본다
 
 
-def in_document(blocks, what, value):
-    """원문 표에서 이름이 what인 줄의 첫 금액(당기)이 value인가. 원·천원·백만원 표시를 모두 본다."""
+def current_columns(rows):
+    """표 제목 줄에서 이번 사업연도(가장 큰 '제 N 기', 없으면 가장 늦은 해)의 칸 번호들. 모르면 []."""
+    head = []
+    for r in rows:
+        g = r["grid"]
+        if g and re.search(r"[가-힣]", g[0]) and not re.search(r"과목|구분|계정", g[0]) and any(re.search(r"\d", c) for c in g[1:]) \
+                and not any(TERM.search(re.sub(r"\s", "", c)) for c in g):
+            break
+        head.append(g)
+    else:
+        return []
+    for rule in (TERM, YEAR):
+        at = {}
+        for g in head:
+            for i, c in enumerate(g[1:], 1):
+                if (m := rule.search(re.sub(r"\s", "", c))) and i not in at:
+                    at[i] = int(m.group(1))
+        if at:
+            return [i for i, n in at.items() if n == max(at.values())]
+    return []
+
+
+def document_rows(blocks):
+    """원문의 재무제표 → {"연결": 줄 목록, "별도": 줄 목록}. 그 재무제표가 원문에 없으면 None, 있는데 못 읽으면 [].
+    줄은 API와 같은 모양이라 measure로 똑같이 계산한다. 이번 사업연도의 칸을 제목으로 고르고, 금액이 하나로 정해지는 줄만 쓴다."""
+    out = {"연결": None, "별도": None}
+    tables = {}
     for b in blocks:
-        if "cells" not in b or not b["cells"] or plain(b["cells"][0]) not in ROW_NAMES[what]:
+        if "table" in b and b["path"] and (m := SECTION.fullmatch(re.sub(r"\s", "", b["path"][-1]))):
+            tables.setdefault(b["table"], ("연결" if m.group(1) else "별도", []))[1].append(b)
+    for kind, rows in tables.values():
+        if sum(any(re.search(r"\d,\d{3}|\d{4}", c) for c in r["grid"][1:]) for r in rows) < 3:
+            continue                    # '해당사항 없음'이나 단위만 적힌 표
+        if out[kind] is None:
+            out[kind] = []
+        names = {plain(r["grid"][0]) for r in rows if r["grid"]}
+        sj = "BS" if names & ASSETS and "부채총계" in names else "IS" if names & (GROSS | COGS | SALES) else None
+        cols = current_columns(rows)
+        if not sj or not cols:
             continue
-        for c in b["cells"][1:]:
-            t = re.sub(r"[\s,()△▲-]", "", c)
-            if re.fullmatch(r"\d{3,}", t):
-                if any(abs(value / u - int(t)) <= 1 for u in (1, 1000, 1_000_000) if int(t) * u >= 1_000_000):
-                    return True
-                break
-    return False
+        for r in rows:
+            if not r["grid"] or not any(w in (r["unit"] or "").replace(" ", "") for w in ("백만원", "천원", "억원", "원")):
+                continue
+            got = {v for i in cols if i < len(r["grid"]) and (v := rc.signed(r["grid"][i], r["unit"])) is not None}
+            if len(got) == 1:
+                out[kind].append({"sj_div": sj, "account_nm": r["grid"][0], "thstrm_amount": str(round(got.pop()))})
+    return out
 
 
-def score(rows, api_no, first_no, blocks=None):
-    """처음 낸 보고서의 숫자만 쓴다. API가 정정본의 숫자를 주면, 처음 낸 원문에 같은 숫자가 있을 때만 쓴다."""
+def read_document(blocks):
+    """처음 낸 원문의 점수 재료. 연결이 있으면 연결, 없으면 별도. 확실하지 않으면 확인 불가."""
+    docs = document_rows(blocks)
+    kind = "연결" if docs["연결"] is not None else "별도"
+    rows = docs[kind]
+    if not rows:
+        return {"상태": UNKNOWN, "이유": OTHER, "설명": "처음 낸 원문의 재무제표를 읽지 못함"}, kind
     m = measure(rows)
-    if m["상태"] != "찾음" or api_no == first_no:
-        return m
+    if m["상태"] == "찾음":
+        if not all(len(pick(rows, ("BS",), {w})) == 1 for w in ("부채총계", "자본총계")):
+            m = {"상태": UNKNOWN, "이유": OTHER, "설명": "원문의 자산총계를 부채+자본으로 확인하지 못함"}
+        elif m["자산"] > MAX_WON:
+            m = {"상태": UNKNOWN, "이유": OTHER, "설명": "원문의 단위가 이상함"}
+    return m, kind
+
+
+def score(rows, fs, api_no, first_no, blocks=None):
+    """(결과, 연결/별도, 자료). 처음 낸 보고서의 숫자만 쓴다.
+    API 자료가 처음 낸 보고서의 연결이면 그대로 쓴다. 정정본이면 처음 낸 원문을 읽는다.
+    API에 별도만 있으면 원문에 연결이 있는지 보고, 있으면 원문의 연결을 읽는다."""
+    kind = {"CFS": "연결", "OFS": "별도"}.get(fs, "")
+    if not rows or (api_no == first_no and fs == "CFS"):
+        return measure(rows), kind, "API"
     if first_no is None or blocks is None:
-        return {"상태": UNKNOWN, "이유": OTHER, "설명": "정정본의 숫자인데 처음 낸 보고서를 확인하지 못함"}
-    miss = [w for w, v in m["재료"] if not in_document(blocks, w, v)]
-    if miss:
-        return {"상태": UNKNOWN, "이유": OTHER, "설명": "정정본의 숫자가 처음 낸 보고서에 없음: " + ", ".join(miss)}
-    return {**m, "방법": m["방법"] + " (정정본, 처음 숫자와 같음)"}
+        return {"상태": UNKNOWN, "이유": OTHER, "설명": "처음 낸 보고서를 확인하지 못함"}, kind, ""
+    if api_no == first_no and document_rows(blocks)["연결"] is None:
+        return measure(rows), kind, "API"
+    return *read_document(blocks), "처음 낸 원문"
 
 
 def first_filing(items, year):
-    """그 사업연도(12월 결산)에 처음 낸 사업보고서. '[기재정정]…'과 '사업보고서제출기한연장신고서'는 뺀다."""
-    got = [x for x in items if re.fullmatch(rf"사업보고서\s*\({year}\.12\)", x["report_nm"].strip())]
-    return min(got, key=lambda x: x["rcept_no"]) if got else None
+    """그 사업연도(12월 결산)에 처음 낸 사업보고서.
+    '[첨부추가]'와 '[첨부정정]'은 본문 숫자가 그대로인 보고서라 함께 본다 (처음 것이 목록에서 사라지고 이것만 남는 회사가 있음).
+    '[기재정정]'은 쓰지 않는다. 그보다 앞선 보고서가 없으면 처음 숫자를 알 수 없으므로 None.
+    사는 날은 여기서 고른 보고서의 접수일(rcept_dt)로 정한다."""
+    at = [x for x in items if re.fullmatch(rf"(?:\[[^\]]+\])?사업보고서\s*\({year}\.12\)", x["report_nm"].strip())]
+    if not at:
+        return None
+    x = min(at, key=lambda x: x["rcept_no"])
+    return x if re.match(r"사업보고서|\[첨부(?:추가|정정)\]", x["report_nm"].strip()) else None
 
 
 # ---------- 회사 뽑기 (PROFIT_PLAN.md 7절) ----------
 
-SEED = 20261231
+SEED = 20270104                           # 첫 시험은 20261231
 TARGETS = (2016, 2023)                    # 사업연도
 YEARS = range(2015, 2026)                 # 자료가 있을 수 있는 사업연도
 NOW = "20261130"
 NOT_COMPANY = re.compile(r"스팩|기업인수목적|리츠|부동산투자|위탁관리|인프라|선박투자|증권|은행|보험|생명|화재|카드|캐피탈|금융지주")
 PER_GROUP, POOL = 6, 12
-PICKS = os.path.join(HERE, "profit_picks.csv")
-RESULT = os.path.join(HERE, "profit_test.csv")
+PICKS = os.path.join(HERE, "profit_picks2.csv")
+RESULT = os.path.join(HERE, "profit_test2.csv")
+FIRST_TEST = set("""028050 010130 010950 450080 018880 030000 004980 002900 004910 023150 026940 055490 222040 357780 310210
+041960 122990 417200 189860 019540 032540 226340 070300 053270 119860 090730 035480 087730 221610 152330""".split())   # 첫 시험의 30곳
 
 
 def caps(market, prefix):
@@ -169,7 +234,7 @@ def near_years(listed, targets=TARGETS):
 def counted_get(url, **kw):
     """요청 수를 파일에 적고 LIMIT을 넘으면 멈춘다."""
     import requests
-    path = os.path.join(CACHE, "requests.txt")
+    path = os.path.join(CACHE, "requests2.txt")
     n = int(open(path).read()) if os.path.exists(path) else 0
     if n >= LIMIT:
         sys.exit(f"DART 요청 {LIMIT}번에 닿아 멈춥니다")
@@ -200,7 +265,7 @@ def groups():
     now = set(caps("KOSPI", NOW)) | set(caps("KOSDAQ", NOW))
     pool = {}
     for code in sorted({c for a in at.values() for c in a}):
-        if code not in corp or code in rc.ALL_COMPANIES or NOT_COMPANY.search(corp[code][1]):
+        if code not in corp or code in rc.ALL_COMPANIES or code in FIRST_TEST or NOT_COMPANY.search(corp[code][1]):
             continue
         listed = [y for y in YEARS if any(code in at[m, y] for m in ("KOSPI", "KOSDAQ"))]
         if len(listed) < 2 or not (set(listed) & set(TARGETS)):
@@ -317,7 +382,7 @@ def fetch():
                 continue
             with zipfile.ZipFile(io.BytesIO(body)) as zf, open(doc_path(p, row), "wb") as w:
                 w.write(zf.read(row["rcept_no"] + ".xml"))
-    print("DART 요청 누적", open(os.path.join(CACHE, "requests.txt")).read())
+    print("DART 요청 누적", open(os.path.join(CACHE, "requests2.txt")).read())
 
 
 def run():
@@ -330,20 +395,20 @@ def run():
             with open(doc_path(p, row), "rb") as r:
                 blocks = rc.parse(rc.decode(r.read()))
         api_no = rows[0]["rcept_no"] if rows else ""
-        s = score(rows, api_no, row and row["rcept_no"], blocks)
+        s, kind, source = score(rows, fs, api_no, row and row["rcept_no"], blocks)
         if s["상태"] != "찾음" and not rows and p["묶음"] == "나중에 상장폐지":
             s["이유"] = GONE
-        out.append({**{k: p[k] for k in ("묶음", "종목코드", "회사", "목표 연도", "사업연도")}, "구분": {"CFS": "연결", "OFS": "별도"}.get(fs, ""),
+        out.append({**{k: p[k] for k in ("묶음", "종목코드", "회사", "목표 연도", "사업연도")}, "구분": kind, "자료": source,
                     "상태": s["상태"], "이유": s.get("이유", ""), "방법": s.get("방법") or s.get("설명", ""),
                     "총이익": s.get("총이익", ""), "자산총계": s.get("자산", ""),
                     "점수": f"{s['총이익'] / s['자산']:.4f}" if s["상태"] == "찾음" else "",
-                    "API 접수번호": api_no, "처음 접수번호": row["rcept_no"] if row else ""})
+                    "API 접수번호": api_no, "처음 접수번호": row["rcept_no"] if row else "", "접수일": row["rcept_dt"] if row else ""})
     with open(RESULT, "w", newline="", encoding="utf-8-sig") as w:
         c = csv.DictWriter(w, list(out[0]))
         c.writeheader()
         c.writerows(out)
     for r in out:
-        print(*(r[k] for k in ("묶음", "회사", "사업연도", "구분", "상태", "이유", "방법", "총이익", "자산총계", "점수")), sep=" | ")
+        print(*(r[k] for k in ("묶음", "회사", "사업연도", "구분", "자료", "상태", "이유", "방법", "총이익", "자산총계", "점수")), sep=" | ")
 
 
 if __name__ == "__main__":

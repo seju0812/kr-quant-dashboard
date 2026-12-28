@@ -54,29 +54,72 @@ def test_gross_loss_sign():
     assert m["총이익"] == -100 * E8
 
 
-def doc(gross, assets):
-    return [{"path": (), "cells": ["Ⅲ. 매출총이익", gross, "1,111"]}, {"path": (), "cells": ["자 산 총 계", "", assets, "2,222"]}]
+def table(*rows):
+    return "<TABLE><TBODY>" + "".join("<TR>" + "".join(f"<TD>{c}</TD>" for c in r) + "</TR>" for r in rows) + "</TBODY></TABLE>"
 
 
-def test_corrected_numbers_need_first_report():
-    rows = base(row("IS", "매출총이익", 300 * E8))
-    assert p.score(rows, "2", "2")["상태"] == "찾음"                       # 처음 낸 보고서의 숫자
-    assert p.score(rows, "9", "2")["상태"] == p.UNKNOWN                    # 정정본인데 확인할 원문이 없음
-    assert p.score(rows, "9", "2", doc("30,000", "100,000"))["상태"] == "찾음"     # 백만원 표에 같은 숫자
-    bad = p.score(rows, "9", "2", doc("29,000", "100,000"))
-    assert bad["상태"] == p.UNKNOWN and "총이익" in bad["설명"]
-    assert p.score(rows, "9", None, doc("30,000", "100,000"))["상태"] == p.UNKNOWN
+def fs(title, k, unit="백만원", head=("과목", "주석", "제 11 기", "제 10 기")):
+    """총이익 300×k억, 자산 1000×k억짜리 재무제표 한 벌. 주석 번호 칸이 끼어 있고 전기 숫자는 다르다."""
+    n = lambda v: f"{v * k:,}"
+    return f"<SECTION-2><TITLE>{title}</TITLE><P>(단위 : {unit})</P>" + table(
+        head, ("자 산 총 계", "", n(100000), "7,777"), ("부채총계", "", n(40000), "7,000"), ("자본총계", "", n(60000), "777")) + table(
+        head, ("Ⅰ. 매출액", "4,5", n(90000), "9,999"), ("Ⅱ. 매출원가", "4", n(60000), "8,888"), ("Ⅲ. 매출총이익", "", n(30000), "1,111")) + "</SECTION-2>"
 
 
-def test_document_uses_current_year_only():
-    assert not p.in_document(doc("29,000", "100,000"), "총이익", 1111 * 10**6)
-    assert p.in_document(doc("(30,000)", "100,000"), "총이익", 300 * E8)
+NONE = "<SECTION-2><TITLE>2. 연결재무제표</TITLE><P>해당사항 없음</P></SECTION-2>"
+
+
+def parsed(*parts):
+    return rc.parse("<SECTION-1><TITLE>III. 재무에 관한 사항</TITLE>" + "".join(parts) + "</SECTION-1>")
+
+
+def test_document_current_year_and_unit():
+    m, kind = p.read_document(parsed(fs("2. 연결재무제표", 1), fs("4. 재무제표", 2)))
+    assert (m["상태"], m["총이익"], m["자산"], kind) == ("찾음", 300 * E8, 1000 * E8, "연결"), m
+    m, _ = p.read_document(parsed(fs("2-1. 연결 재무상태표", 1, head=("", "주석", "제 10 기", "제 11 기"))))
+    assert m["총이익"] == 1111 * 10**6 and m["자산"] == 7777 * 10**6      # 칸 순서가 아니라 기수로 고른다
+
+
+def test_document_not_sure_is_unknown():
+    assert p.read_document(parsed(fs("2. 연결재무제표", 1, unit="천달러")))[0]["상태"] == p.UNKNOWN
+    assert p.read_document(parsed(fs("2. 연결재무제표", 1, head=("과목", "", "", ""))))[0]["상태"] == p.UNKNOWN
+    assert p.read_document(parsed(fs("2. 연결재무제표", 10**6)))[0]["상태"] == p.UNKNOWN      # 단위가 틀린 보고서
+    # 연결이 있는데 못 읽으면 별도로 바꾸지 않는다
+    m, kind = p.read_document(parsed(fs("2. 연결재무제표", 1, unit="천달러"), fs("4. 재무제표", 2)))
+    assert m["상태"] == p.UNKNOWN and kind == "연결"
+
+
+def test_corrected_numbers_read_from_first_report():
+    rows = base(row("IS", "매출총이익", 299 * E8))
+    both = parsed(fs("2. 연결재무제표", 1), fs("4. 재무제표", 2))
+    assert p.score(rows, "CFS", "2", "2")[0]["총이익"] == 299 * E8                  # API가 처음 낸 보고서
+    assert p.score(rows, "CFS", "9", "2", both)[0]["총이익"] == 300 * E8            # 정정본이면 원문의 숫자
+    assert p.score(rows, "CFS", "9", "2")[0]["상태"] == p.UNKNOWN                   # 원문이 없음
+    assert p.score(rows, "CFS", "9", None, both)[0]["상태"] == p.UNKNOWN            # 처음 낸 보고서를 모름
+
+
+def test_separate_only_api_uses_consolidated_document():
+    rows = base(row("IS", "매출총이익", 299 * E8))
+    both = parsed(fs("2. 연결재무제표", 1), fs("4. 재무제표", 2))
+    for api_no in ("2", "9"):
+        m, kind, _ = p.score(rows, "OFS", api_no, "2", both)
+        assert kind == "연결" and m["총이익"] == 300 * E8
+    m, kind, source = p.score(rows, "OFS", "2", "2", parsed(NONE, fs("4. 재무제표", 2)))
+    assert kind == "별도" and source == "API" and m["총이익"] == 299 * E8
 
 
 def test_first_filing_skips_corrections_and_extensions():
     items = [{"report_nm": "사업보고서제출기한연장신고서 (2020.12)", "rcept_no": "1"}, {"report_nm": "[기재정정]사업보고서 (2020.12)", "rcept_no": "3"},
              {"report_nm": "사업보고서 (2020.12)", "rcept_no": "2"}, {"report_nm": "사업보고서 (2020.06)", "rcept_no": "0"}]
     assert p.first_filing(items, 2020)["rcept_no"] == "2" and p.first_filing(items, 2019) is None
+
+
+def test_first_filing_attachment_versions():
+    add = {"report_nm": "[첨부추가]사업보고서 (2016.12)", "rcept_no": "20170331000002", "rcept_dt": "20170331"}
+    fix = {"report_nm": "[기재정정]사업보고서 (2016.12)", "rcept_no": "20170526000001", "rcept_dt": "20170526"}
+    assert p.first_filing([fix, add], 2016)["rcept_dt"] == "20170331"
+    assert p.first_filing([fix], 2016) is None                                    # 처음 숫자를 알 수 없음
+    assert p.first_filing([{**fix, "rcept_no": "20170330000001"}, add], 2016) is None   # 정정 뒤에 첨부만 추가한 것
 
 
 def test_financial_by_balance_sheet():
@@ -93,7 +136,7 @@ def test_request_limit():
     with tempfile.TemporaryDirectory() as d:
         old, p.CACHE = p.CACHE, d
         try:
-            with open(os.path.join(d, "requests.txt"), "w") as w:
+            with open(os.path.join(d, "requests2.txt"), "w") as w:
                 w.write(str(p.LIMIT))
             try:
                 p.counted_get("http://localhost")
