@@ -107,6 +107,21 @@ def test_lost_by_correction():
     assert f.lost_by_correction(r) and not f.lost_by_correction({**r, "이유": p.NO_COGS}) and not f.lost_by_correction({**r, "정정": ""})
 
 
+def test_broken_document_is_unknown():
+    cell = {"연도": 2016, "종목코드": "000000", "시장": "KOSPI", "이름": "가", "제외": "", "fs": "CFS", "rows": [{"sj_div": "BS"}]}
+    old = f.read_list, f.doc_path
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "a.xml.gz")
+        with gzip.open(path, "wb") as w:
+            w.write("<DOCUMENT>가".encode("cp949") + b"\x80 \xff</DOCUMENT>")
+        f.read_list, f.doc_path = lambda c: [FIRST, FIX], lambda *a: path
+        try:
+            r = f.build_cell(cell)
+        finally:
+            f.read_list, f.doc_path = old
+    assert r["상태"] == p.UNKNOWN and "깨짐" in r["설명"] and r["점수"] == ""
+
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in list(globals().items()) if k.startswith("test_")]
     for name, fn in tests:

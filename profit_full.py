@@ -257,7 +257,11 @@ def build_cell(cell):
     if first:
         out.update({"접수번호": first["rcept_no"], "접수일": first["rcept_dt"]})
     path = first and need_doc(cell, items) and doc_path(code, year, first["rcept_no"])
-    xml = read_doc(path) if path else None
+    broken = ""
+    try:
+        xml = read_doc(path) if path else None
+    except ValueError:                               # 깨진 글자가 있는 원문은 읽지 않는다 (rc.decode)
+        xml, broken = None, ", 원문 글자가 깨짐"
     blocks = rc.parse(xml) if xml else None
     if not cell["fs"]:
         if not any(re.search(rf"사업보고서\s*\({year}\.12\)", x["report_nm"]) for x in items):
@@ -268,12 +272,12 @@ def build_cell(cell):
             out["제외"] = p.excluded(code, out["이름"], "", "", bs)
             if out["제외"]:
                 return out
-        out.update({"상태": p.UNKNOWN, "이유": p.NO_API, "설명": "일괄 파일에 없음" + ("" if blocks else ", 원문도 확인 못 함")})
+        out.update({"상태": p.UNKNOWN, "이유": p.NO_API, "설명": "일괄 파일에 없음" + ("" if blocks else ", 원문도 확인 못 함") + broken})
         return out
     no = first and first["rcept_no"]
     s, kind, source = p.score(cell["rows"], cell["fs"], "정정본" if fixed or not first else no, no, blocks)
     out.update({"구분": kind, "자료": "일괄 파일" if source == "API" else source, "상태": s["상태"], "이유": s.get("이유", ""),
-                "설명": s.get("방법") or s.get("설명", "")})
+                "설명": s.get("방법") or s.get("설명", "") + broken})
     if s["상태"] == "찾음":
         out.update({"총이익": s["총이익"], "자산총계": s["자산"], "점수": f"{s['총이익'] / s['자산']:.6f}"})
     return out
