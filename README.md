@@ -24,6 +24,7 @@ streamlit run app.py
 | 스크리닝 | `fundamentals.csv`, `financials.csv`, `kospi_YYYYMMDD.csv` (종목별 원본) | **아니요** |
 | 싼 주식, 진짜일까 함정일까 | `public_data/check_summary.csv` (47개 빨간불 검사 개수만, 회사 이름·시세 없음). 로컬에 `quality_check.csv`가 있으면 회사별 표도 | 요약만 예 |
 
+- **자료 출처:** 시세·시가총액·상장주식수·종목 목록은 한국거래소 자료입니다 — 출처: KRX 통계정보 (Source: KRX statistical information). 실시간 예측은 KRX Open API(openapi.krx.co.kr)로 받습니다. 재무제표는 OpenDART(금융감독원), 수정주가는 네이버 금융입니다.
 - **원본 시세는 재배포하지 않습니다.** 스크리닝 원본(KRX 시세·지표)과 딥 모멘텀 입력(`monthly_prices*.csv`, 예측 파일)은 git에 넣지 않습니다.
 - 스크리닝 원본이 없으면 스크리닝 탭은 방법, 단계별 종목 수(`public_data/screening_summary.csv`), 티에이치엔 리포트만 보여줍니다. 아래 순서로 원본을 만들면 전체 표가 보입니다.
 - 빨간불 검사 요약(`public_data/check_summary.csv`)은 `.venv/bin/python make_check_summary.py`로 `quality_check.csv`에서 만듭니다. 이미 있으면 덮어쓰지 않고 같은지만 확인합니다.

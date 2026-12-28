@@ -19,6 +19,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import krx_openapi as ko  # noqa: E402
 
+ko.PACER = None   # 테스트: 실제 요청 횟수 파일에 세지 않고 기다리지 않음 (Pacer는 따로 시험)
+
 KEY = "TESTKEY-SHOULD-NOT-APPEAR"
 DAY = "20991230"
 ROW = {"BAS_DD": DAY, "ISU_CD": "000001", "ISU_NM": "가", "MKT_NM": "KOSPI", "SECT_TP_NM": "", "TDD_CLSPRC": "1,000",
@@ -161,18 +163,24 @@ def test_fetch_vanished_failure_is_not_no_data():
                     raise ConnectionError("KRX 로그인 실패")
                 return [], "ISIN KR7000020000"          # 조회는 됐는데 자료 없음 (정리매매 없음)
             raises(cd.VanishedFetchError, cd.fetch_vanished, query)
-            assert cd.load_krx_raw("000010", "2099-01-30") is None       # 실패: 저장 안 함 → 다음 실행에서 다시 todo
-            assert cd.load_krx_raw("000020", "2099-01-30") == []         # 진짜 자료 없음
-            path, _, _ = cd.krx_raw_path("000020", "2099-01-30")
-            assert "자료 없음" in json.load(gzip.open(path, "rt"))["note"]
-            # 다시 실행: 실패했던 것만 다시 조회, 이번엔 성공
+            assert cd.load_krx_raw("000010", "2099-01-30") is None       # 실패: 저장 안 함
+            assert cd.load_krx_raw("000020", "2099-01-30") is None       # 실패하면 바로 멈춰 다음 종목은 묻지 않음
+            # 다시 실행 (이어받기): 000010 성공, 000020은 조회 성공·자료 없음
             seen = []
 
             def query2(code, start, end):
                 seen.append(code)
+                if code == "000020":
+                    return [], "ISIN KR7000020000"
                 return [["20990130", 100.0, 0], ["20990205", 50.0, 10]], "ISIN KR7000010000"
             cd.fetch_vanished(query2)
-            assert seen == ["000010"] and cd.load_krx_raw("000010", "2099-01-30")[-1] == ["20990205", 50.0, 10]
+            assert seen == ["000010", "000020"] and cd.load_krx_raw("000010", "2099-01-30")[-1] == ["20990205", 50.0, 10]
+            assert cd.load_krx_raw("000020", "2099-01-30") == []         # 진짜 자료 없음
+            path, _, _ = cd.krx_raw_path("000020", "2099-01-30")
+            assert "자료 없음" in json.load(gzip.open(path, "rt"))["note"]
+            seen.clear()
+            cd.fetch_vanished(query2)
+            assert seen == []                                            # 저장한 종목은 다시 묻지 않음
         finally:
             cd.DATA_DIR, cd.WRITE_CACHE, cd.CACHE_DIRS = saved
 
@@ -198,6 +206,112 @@ def test_old_failure_cache_stops_clean_and_score():
             assert cd.load_krx_raw("000010", "2099-01-30") == [] and ls.vanished_fetch_failures(tmp) == []
         finally:
             cd.DATA_DIR, cd.WRITE_CACHE, cd.CACHE_DIRS = saved
+
+
+def test_pacer_gap_and_daily_limit():
+    t = [0.0]
+    slept = []
+
+    def sleep(x):
+        slept.append(x)
+        t[0] += x
+    with tempfile.TemporaryDirectory() as tmp:
+        f = os.path.join(tmp, "calls.json")
+        p = ko.Pacer(count_file=f, gap=1.0, limit=3, clock=lambda: t[0], sleep=sleep, today="2099-01-02")
+        p.wait()
+        t[0] += 0.3
+        p.wait()
+        assert abs(slept[0] - 0.7) < 1e-9                 # 요청 사이 1초
+        p.wait()
+        raises(ko.KrxOpenApiError, p.wait)               # 하루 상한
+        assert json.load(open(f)) == {"2099-01-02": 3}
+        q = ko.Pacer(count_file=f, limit=3, today="2099-01-02")   # 다시 실행해도 파일의 합계로 멈춤
+        raises(ko.KrxOpenApiError, q.wait)
+
+
+# 날짜별 전 종목 응답 (가짜): 2020-01-01(수)은 휴장일, 01-02·01-03 거래일, 01-04·05 주말
+DAYS = {"20200101": ([], []), "20200102": ([dict(ROW, BAS_DD="20200102", ISU_CD="000010", TDD_CLSPRC="500", ACC_TRDVOL="0")],
+                                           [dict(ROW, BAS_DD="20200102", ISU_CD="000020", TDD_CLSPRC="9", ACC_TRDVOL="77")]),
+        "20200103": ([dict(ROW, BAS_DD="20200103", ISU_CD="000010", TDD_CLSPRC="-", ACC_TRDVOL="0")],
+                     [dict(ROW, BAS_DD="20200103", ISU_CD="000030", TDD_CLSPRC="1", ACC_TRDVOL="1")]),
+        "20200106": ([dict(ROW, BAS_DD="20200106", ISU_CD="000099")], [dict(ROW, BAS_DD="20200106", ISU_CD="000098")])}
+CAL = ["20200102", "20200103", "20200106"]
+
+
+def day_get(calls, fail_on=None, days=DAYS):
+    def get(url, params=None, headers=None, timeout=None):
+        day = params["basDd"]
+        calls.append((url.rsplit("/", 1)[1], day))
+        if fail_on and day == fail_on:
+            raise ConnectionError("down")
+        kospi, kosdaq = days[day]
+        return Resp(200, {"OutBlock_1": kospi if "stk_" in url else kosdaq})
+    return get
+
+
+def test_raw_series_holiday_absent_shared_and_resume():
+    with tempfile.TemporaryDirectory() as tmp:
+        calls = []
+        # 01-03에서 연결 실패 → 멈춤, 받은 날짜(01-01, 01-02)는 캐시에 남음
+        e = raises(ko.KrxOpenApiError, ko.raw_series, "000010", "20200101", "20201231", tmp, trading_days=CAL,
+                   key=KEY, get=day_get(calls, fail_on="20200103"))
+        assert "연결 실패" in str(e)
+        assert [d for _, d in calls] == ["20200101", "20200101", "20200102", "20200102", "20200103"]   # 주말은 묻지 않음
+        calls.clear()
+        rows, note = ko.raw_series("000010", "20200101", "20201231", tmp, trading_days=CAL, key=KEY, get=day_get(calls))
+        assert [d for _, d in calls] == ["20200103", "20200103", "20200106", "20200106"]                 # 이어받기
+        assert rows == [["20200102", 500.0, 0]]          # 01-03은 종가 '-'라 넣지 않음 (pykrx와 같은 규칙), 01-06은 종목 없음
+        assert "거래일 3, 휴장일 1, 그 종목 없는 거래일 1" in note, note
+        calls.clear()
+        rows, note = ko.raw_series("000020", "20200101", "20201231", tmp, trading_days=CAL, key=KEY, get=day_get(calls))
+        assert calls == [] and rows == [["20200102", 9.0, 77]]        # 같은 날짜 응답을 다른 종목이 같이 씀 (요청 0)
+        assert json.load(gzip.open(os.path.join(tmp, "openapi_stk_bydd_trd_20200101.json.gz"), "rt")) == []   # 휴장일 저장
+
+
+def test_raw_series_mismatch_stops():
+    with tempfile.TemporaryDirectory() as tmp:     # 달력상 거래일인데 빈 응답 → 조회 실패로 보고 멈춤, 저장 안 함
+        days = dict(DAYS, **{"20200102": ([], [])})
+        e = raises(ko.KrxOpenApiError, ko.raw_series, "000010", "20200102", "20200102", tmp, trading_days=CAL,
+                   key=KEY, get=day_get([], days=days))
+        assert "거래일인데 빈 응답" in str(e) and not os.listdir(tmp)
+    with tempfile.TemporaryDirectory() as tmp:     # 달력상 휴장일인데 자료 있음 → 멈춤
+        days = dict(DAYS, **{"20200101": ([dict(ROW, BAS_DD="20200101")], [dict(ROW, BAS_DD="20200101", ISU_CD="000002")])})
+        e = raises(ko.KrxOpenApiError, ko.raw_series, "000010", "20200101", "20200102", tmp, trading_days=CAL,
+                   key=KEY, get=day_get([], days=days))
+        assert "휴장일인데" in str(e)
+    with tempfile.TemporaryDirectory() as tmp:     # 달력 없이: 한 시장만 빈 응답 → 멈춤
+        days = dict(DAYS, **{"20200102": (DAYS["20200102"][0], [])})
+        e = raises(ko.KrxOpenApiError, ko.raw_series, "000010", "20200102", "20200102", tmp, key=KEY, get=day_get([], days=days))
+        assert "한 시장만" in str(e)
+
+
+def test_live_fetch_vanished_uses_openapi_not_pykrx():
+    """실시간 폴더의 --fetch-vanished는 Open API 일별매매정보로 krxraw_를 만든다 (pykrx 없음). 형식 [날짜, 원래 종가, 거래량]."""
+    import clean_data as cd
+    saved = (cd.DATA_DIR, cd.WRITE_CACHE, cd.CACHE_DIRS, cd.END_DAY, ko.fetch_raw, ko.load_key)
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            cd.DATA_DIR, cd.WRITE_CACHE, cd.CACHE_DIRS, cd.END_DAY = tmp, os.path.join(tmp, "cache"), [os.path.join(tmp, "cache")], "20200131"
+            os.makedirs(cd.WRITE_CACHE)
+            with gzip.open(os.path.join(cd.WRITE_CACHE, f"naverv_005930_{cd.HISTORY_START}_20200131.json.gz"), "wt") as f:
+                json.dump([[d, 1.0, 1] for d in ["20191231"] + CAL], f)              # 거래일 달력
+            pd.DataFrame({"종목코드": ["000010", "000020"], "월말": ["2019-12-31", "2019-12-31"]}).to_csv(
+                os.path.join(tmp, cd.OUT_VANISHED_TODO), index=False, encoding="utf-8-sig")
+            days = dict(DAYS, **{"20191231": ([dict(ROW, BAS_DD="20191231", ISU_CD="000010", TDD_CLSPRC="600", ACC_TRDVOL="0")], [])})
+            days["20191231"] = (days["20191231"][0], [dict(ROW, BAS_DD="20191231", ISU_CD="000020", TDD_CLSPRC="8", ACC_TRDVOL="5")])
+            calls = []
+            ko.load_key = lambda *a: KEY
+            ko.fetch_raw = lambda service, day, key, get=None, pacer=None: \
+                (calls.append(day), days[day][0 if service.startswith("stk") else 1])[1]
+            cd.fetch_vanished()
+            assert cd.load_krx_raw("000010", "2019-12-31") == [["20191231", 600.0, 0], ["20200102", 500.0, 0]]
+            assert cd.load_krx_raw("000020", "2019-12-31") == [["20191231", 8.0, 5], ["20200102", 9.0, 77]]
+            path, _, _ = cd.krx_raw_path("000010", "2019-12-31")
+            assert json.load(gzip.open(path, "rt"))["note"].startswith("KRX Open API 일별매매정보 20191231~20200106")
+            assert len(calls) == 2 * 4                   # 날짜 4개(휴장일 포함) × 두 시장, 두 종목이 같이 씀
+            assert "pykrx" not in sys.modules
+        finally:
+            cd.DATA_DIR, cd.WRITE_CACHE, cd.CACHE_DIRS, cd.END_DAY, ko.fetch_raw, ko.load_key = saved
 
 
 if __name__ == "__main__":

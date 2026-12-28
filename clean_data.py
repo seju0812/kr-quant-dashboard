@@ -38,6 +38,8 @@ monthly_clean.csv (학습용, 원본은 그대로):
   입력 monthly_*.csv와 결과 clean_*.csv·monthly_clean_all.csv는 모두 그 폴더 (이름은 연구용과 같음).
   캐시는 그 폴더의 cache/ → 이전 달 live_data/*/cache/ → krx_cache/ 순서로 읽고, 새로 받는 KRX 원래 종가(--fetch-vanished)는
   그 폴더의 cache/에만 쓴다.
+  실시간 --fetch-vanished는 pykrx 대신 KRX Open API 일별매매정보(날짜별 전 종목)로 같은 형식의 krxraw_를 만든다 (2026-12-28).
+  요청은 하나씩 1초 간격, 하루 2,000번 이하. 실패하면 저장하지 않고 멈추고, 다시 실행하면 받은 날짜부터 이어받는다.
 """
 import gzip
 import json
@@ -542,7 +544,7 @@ def build(months, types, ext, mis):
     if missing:
         pd.DataFrame(missing, columns=["종목코드", "월말"]).to_csv(out(OUT_VANISHED_TODO), index=False, encoding="utf-8-sig")
         raise SystemExit(f"KRX 원래 종가 캐시가 없는 행 {len(missing)}개 → {out(OUT_VANISHED_TODO)}. "
-                         "먼저 같은 인자에 --fetch-vanished를 붙여 실행 (KRX 로그인 1번, 종목마다 1번 조회)")
+                         "먼저 같은 인자에 --fetch-vanished를 붙여 실행 (실시간: KRX Open API 일별매매정보, 연구용: pykrx)")
     hold_blank = pd.Series([any((t, months[j]) in blank for j in range(idx[m] + 1, int(e) + 1))
                             for t, m, e in zip(df["종목코드"], df["월말"], df["hold_end"])], index=df.index)
     kinds = df["exit_kind"].value_counts()
@@ -653,12 +655,25 @@ def krx_raw_query(code, start, end):
     return rows, f"ISIN {isin}"
 
 
+CALENDAR_CODE = "005930"   # 거래일 달력 (monthly_data.py와 같은 삼성전자 네이버 일별)
+
+
+def openapi_raw_query(code, start, end):
+    """실시간 경로 (2026-12-28부터): KRX Open API 일별매매정보(날짜별 전 종목)로 [[날짜, 원래 종가, 거래량], ...].
+    pykrx를 쓰지 않는다. 기간은 start ~ end, 단 거래일 달력(이번 달 네이버 삼성전자 일별)의 마지막 거래일까지.
+    날짜별 응답은 cache/openapi_*_bydd_trd_{날짜}에 저장돼 여러 종목이 같이 쓰고, 멈췄다 다시 실행하면 이어받는다."""
+    import krx_openapi as ko
+    cal = [d for d, _, _ in load_daily(CALENDAR_CODE)]
+    return ko.raw_series(code, start, end, WRITE_CACHE, [d for d in CACHE_DIRS if d != WRITE_CACHE], trading_days=cal)
+
+
 def fetch_vanished(query=None):
-    """OUT_VANISHED_TODO의 행마다 KRX 개별종목 시세(원래 종가)를 1번 조회해 캐시.
+    """OUT_VANISHED_TODO의 행마다 KRX 원래 종가를 조회해 캐시 (krxraw_{코드}_{월말}_{1년 뒤}: rows [[날짜, 원래 종가, 거래량]], note).
+    - 실시간 폴더(--out live_data/YYYY-MM): KRX Open API 일별매매정보 (openapi_raw_query). 연구용 폴더: 예전 pykrx (krx_raw_query).
     - 조회가 되면 결과를 저장 (빈 결과도 '조회 성공, 자료 없음'으로 저장 → 정리매매 없음 → −100%).
-    - 조회가 실패하면(예외) 저장하지 않는다. 실패를 '자료 없음'으로 저장하면 −100%가 되기 때문 (2026-12-28 수정).
-      끝까지 본 뒤 실패가 하나라도 있으면 멈춘다 → 다음 단계(clean_data, 채점)로 가지 않는다."""
-    query = query or krx_raw_query
+    - 조회가 실패하면(예외) 저장하지 않고 바로 멈춘다 (2026-12-28 수정). 실패를 '자료 없음'으로 저장하면 −100%가 되기 때문.
+      다음 단계(clean_data, 채점)로 가지 않는다. 다시 실행하면 저장한 종목·날짜는 건너뛰고 이어받는다."""
+    query = query or (openapi_raw_query if os.path.normpath(DATA_DIR) != "." else krx_raw_query)
     todo = pd.read_csv(out(OUT_VANISHED_TODO), dtype={"종목코드": str}, encoding="utf-8-sig")
     failed = []
     for code, m in todo[["종목코드", "월말"]].itertuples(index=False):
@@ -668,10 +683,11 @@ def fetch_vanished(query=None):
             continue
         try:
             rows, note = query(code, start, end)
-        except Exception as e:   # 메시지에 아이디 등이 들어갈 수 있어 종류만
-            failed.append((code, m, type(e).__name__))
-            print(f"  {code} {m}: 조회 실패 ({type(e).__name__}) → 저장하지 않음")
-            continue
+        except Exception as e:   # pykrx 메시지에는 아이디 등이 들어갈 수 있어 종류만 (Open API 메시지는 키를 지운 것)
+            why = str(e)[:200] if type(e).__name__ == "KrxOpenApiError" else type(e).__name__
+            failed.append((code, m, why))
+            print(f"  {code} {m}: 조회 실패 ({why}) → 저장하지 않고 멈춤")
+            break
         if not rows:
             note += " (조회 성공, 자료 없음)"
         os.makedirs(os.path.dirname(path), exist_ok=True)   # 없던 캐시는 쓰기 폴더(실시간: live_data/YYYY-MM/cache)에
@@ -682,8 +698,8 @@ def fetch_vanished(query=None):
         print(f"  {code} {m}: {note}, {len(rows)}행, 월말 뒤 거래 {len(traded)}일"
               + (f" ({traded[0][0]}~{traded[-1][0]}, 마지막 종가 {traded[-1][1]:,.0f})" if traded else ""))
     if failed:
-        raise VanishedFetchError(f"KRX 원래 종가 조회 실패 {len(failed)}건 {failed[:5]}: 저장하지 않았고 멈춥니다. "
-                                 "자료 없음(−100%)으로 처리하지 않습니다. 채점하지 마세요.")
+        raise VanishedFetchError(f"KRX 원래 종가 조회 실패 {failed}: 저장하지 않았고 멈춥니다. "
+                                 "자료 없음(−100%)으로 처리하지 않습니다. 채점하지 마세요. 같은 명령을 다시 실행하면 이어받습니다.")
 
 
 def bt_dash(day):
@@ -754,7 +770,8 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--all", action="store_true", help="코스피 + 코스닥 합본 (파일 이름에 _all)")
-    ap.add_argument("--fetch-vanished", action="store_true", help="vanished_todo의 KRX 원래 종가를 1번씩 조회")
+    ap.add_argument("--fetch-vanished", action="store_true",
+                    help="vanished_todo의 KRX 원래 종가 조회 (실시간: KRX Open API 일별매매정보, 연구용: pykrx)")
     ap.add_argument("--end-month", metavar="YYYY-MM", help="실시간: 끝 달 (--out과 같이)")
     ap.add_argument("--out", metavar="DIR", help="실시간: live_data/YYYY-MM (입력도 이 폴더)")
     a = ap.parse_args()
