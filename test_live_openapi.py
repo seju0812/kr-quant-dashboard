@@ -302,13 +302,19 @@ def test_live_fetch_vanished_uses_openapi_not_pykrx():
             calls = []
             ko.load_key = lambda *a: KEY
             ko.fetch_raw = lambda service, day, key, get=None, pacer=None: \
-                (calls.append(day), days[day][0 if service.startswith("stk") else 1])[1]
+                (calls.append((service, day)), days[day][0 if service.startswith("stk") else 1])[1]
             cd.fetch_vanished()
             assert cd.load_krx_raw("000010", "2019-12-31") == [["20191231", 600.0, 0], ["20200102", 500.0, 0]]
             assert cd.load_krx_raw("000020", "2019-12-31") == [["20191231", 8.0, 5], ["20200102", 9.0, 77]]
             path, _, _ = cd.krx_raw_path("000010", "2019-12-31")
             assert json.load(gzip.open(path, "rt"))["note"].startswith("KRX Open API 일별매매정보 20191231~20200106")
-            assert len(calls) == 2 * 4                   # 날짜 4개(휴장일 포함) × 두 시장, 두 종목이 같이 씀
+            # 월말(12-31, 정리매매 비율의 기준 가격)부터 달력의 마지막 거래일(01-06)까지의 평일. 01-01은 휴장일이지만 물어서 확인하고,
+            # 01-04·05는 주말이라 묻지 않는다. 날짜·시장마다 정확히 한 번: 두 번째 종목(000020)은 저장된 응답을 같이 쓴다.
+            asked = ["20191231", "20200101", "20200102", "20200103", "20200106"]
+            assert sorted(calls) == sorted((s, d) for d in asked for s in ("stk_bydd_trd", "ksq_bydd_trd")), calls
+            calls.clear()
+            cd.fetch_vanished()                          # 다시 실행: 저장된 것을 쓰고 요청하지 않음
+            assert calls == []
             assert "pykrx" not in sys.modules
         finally:
             cd.DATA_DIR, cd.WRITE_CACHE, cd.CACHE_DIRS, cd.END_DAY, ko.fetch_raw, ko.load_key = saved
