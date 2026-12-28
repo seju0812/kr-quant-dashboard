@@ -43,6 +43,12 @@ def test_doc_errors_are_not_missing():
     with zipfile.ZipFile(b, "w") as z:
         z.writestr("7.xml", "원문")
     assert gzip.decompress(f.get_doc(Fake(b.getvalue()), "7")[0]).decode() == "원문"
+    c = io.BytesIO()
+    with zipfile.ZipFile(c, "w") as z:
+        z.writestr("/7_00760.xml", "감사보고서")
+        z.writestr("/7.xml", "원문")
+    assert gzip.decompress(f.get_doc(Fake(c.getvalue()), "7")[0]).decode() == "원문"
+    fails(lambda: f.get_doc(Fake(c.getvalue()), "8"), rc.FetchError)
     assert f.get_doc(Fake(b"<result><status>014</status></result>"), "7") == (None, "014")
     fails(lambda: f.get_doc(Fake(b"<result><status>900</status></result>"), "7"), rc.FetchError)
     fails(lambda: f.get_doc(Fake(b"<html>error</html>"), "7"), rc.FetchError)

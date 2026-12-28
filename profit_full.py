@@ -166,7 +166,10 @@ def get_doc(f, no):
     body = f.get("document.xml", rcept_no=no)
     if body.startswith(b"PK"):
         with zipfile.ZipFile(io.BytesIO(body)) as zf:
-            return gzip.compress(zf.read(no + ".xml")), ""
+            names = [n for n in zf.namelist() if n.split("/")[-1] == no + ".xml"]      # 옛 보고서는 '/접수번호.xml'로 들어 있기도 하다
+            if len(names) != 1:
+                raise rc.FetchError(f"zip 안에 본문이 {len(names)}개")
+            return gzip.compress(zf.read(names[0])), ""
     m = re.search(rb"<status>(\d{3})</status>", body)
     status = m.group(1).decode() if m else "모름"
     check_status(status)
