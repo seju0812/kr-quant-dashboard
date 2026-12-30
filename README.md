@@ -512,3 +512,4 @@ DART 공시 숫자로 정리한 개별 종목 메모입니다. 매수·매도 �
 | 종목 | 리포트 | 공시 자료 | 한 줄 결론 |
 |---|---|---|---|
 | 티에이치엔 (019180) | [reports/thn_report.md](reports/thn_report.md) | [reports/thn_facts.md](reports/thn_facts.md) | 티에이치엔은 PER 1.34배로 싸 보이지만 3분기 순이익이 1년 전보다 80% 줄었다. 파업 탓의 일시적 문제인지 원가 상승 탓인지 아직 알 수 없어, 4분기 이익률과 재고를 확인할 때까지 판단을 보류한다. |
+| 디와이파워 (210540) | [reports/dyp_report.md](reports/dyp_report.md) | [reports/dyp_facts.md](reports/dyp_facts.md) | 기회 쪽으로 보지만(확신 10점 중 6점), 미국 반덤핑 세율과 매출채권을 확인하기 전의 판단이다. 2027년 1월 말 예정된 반덤핑 예비 판정(미뤄질 수 있음)과 3월 사업보고서로 채점할 예정이다. 매수 추천이 아니다. |
